@@ -46,13 +46,15 @@ METRIC_DEFINITIONS: tuple[MetricDefinition, ...] = (
         ),
     ),
     MetricDefinition(
-        name="Resident Memory (RSS)",
-        unit="MiB (bytes / 1,048,576; raw bytes stored in SQLite/CSV)",
-        source="psutil.Process.memory_info().rss",
+        name="Memory Usage (USS / RSS fallback)",
+        unit="MiB (raw bytes stored in SQLite/CSV)",
+        source="psutil.Process.memory_full_info().uss (fallback: memory_info().rss)",
         description=(
-            "Resident Set Size: physical RAM pages currently held by the process. "
-            "When child processes are included, summing RSS across processes can count shared "
-            "memory pages more than once."
+            "Unique Set Size (USS) measures private unshared physical RAM and tracks macOS Activity "
+            "Monitor's Memory footprint more closely than RSS when readable. On macOS, reading USS "
+            "for other GUI/system processes often raises AccessDenied without elevated privileges, "
+            "so ProcessLens automatically falls back to Resident Set Size (RSS) and labels which "
+            "metric was recorded. Summing RSS across child processes can count shared pages more than once."
         ),
     ),
     MetricDefinition(
@@ -178,6 +180,7 @@ class ProcessSampleRecord:
     vms_bytes: int | None
     status: str  # 'ok', 'priming', 'access_denied', 'exited', 'zombie', 'error'
     error_message: str | None = None
+    uss_bytes: int | None = None
 
 
 @dataclass
@@ -199,6 +202,14 @@ class TickSampleRecord:
     monitor_rss_bytes: int | None
     error_message: str | None = None
     process_rows: list[ProcessSampleRecord] = field(default_factory=list)
+    combined_uss_bytes: int | None = None
+    memory_metric: str = "RSS"  # "USS" or "RSS"
+
+    @property
+    def primary_memory_bytes(self) -> int | None:
+        if self.memory_metric == "USS" and self.combined_uss_bytes is not None:
+            return self.combined_uss_bytes
+        return self.combined_rss_bytes
 
 
 @dataclass

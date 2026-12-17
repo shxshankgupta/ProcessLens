@@ -99,6 +99,8 @@ class Database:
                             gap_detected INTEGER NOT NULL DEFAULT 0,
                             combined_cpu_percent REAL,
                             combined_rss_bytes INTEGER,
+                            combined_uss_bytes INTEGER,
+                            memory_metric TEXT NOT NULL DEFAULT 'RSS',
                             process_count INTEGER NOT NULL,
                             missing_process_count INTEGER NOT NULL DEFAULT 0,
                             monitor_cpu_percent REAL,
@@ -121,6 +123,7 @@ class Database:
                             role TEXT NOT NULL,
                             cpu_percent REAL,
                             rss_bytes INTEGER,
+                            uss_bytes INTEGER,
                             vms_bytes INTEGER,
                             status TEXT NOT NULL,
                             error_message TEXT
@@ -138,19 +141,28 @@ class Database:
                 raise DatabaseError(f"Failed to initialize SQLite schema: {exc}") from exc
 
     def _migrate_sessions_columns(self) -> None:
-        """Add new session metadata columns safely so existing saved DBs keep working."""
-        existing_cols = {
-            str(r["name"])
-            for r in self._conn.execute("PRAGMA table_info(sessions);").fetchall()
+        """Add new columns safely so existing saved DBs keep working."""
+        migrations = {
+            "sessions": {
+                "group_type": "ALTER TABLE sessions ADD COLUMN group_type TEXT NOT NULL DEFAULT 'pid';",
+                "bundle_path": "ALTER TABLE sessions ADD COLUMN bundle_path TEXT NOT NULL DEFAULT '';",
+            },
+            "samples": {
+                "combined_uss_bytes": "ALTER TABLE samples ADD COLUMN combined_uss_bytes INTEGER;",
+                "memory_metric": "ALTER TABLE samples ADD COLUMN memory_metric TEXT NOT NULL DEFAULT 'RSS';",
+            },
+            "process_samples": {
+                "uss_bytes": "ALTER TABLE process_samples ADD COLUMN uss_bytes INTEGER;",
+            },
         }
-        if "group_type" not in existing_cols:
-            self._conn.execute(
-                "ALTER TABLE sessions ADD COLUMN group_type TEXT NOT NULL DEFAULT 'pid';"
-            )
-        if "bundle_path" not in existing_cols:
-            self._conn.execute(
-                "ALTER TABLE sessions ADD COLUMN bundle_path TEXT NOT NULL DEFAULT '';"
-            )
+        for table, cols in migrations.items():
+            existing = {
+                str(r["name"])
+                for r in self._conn.execute(f"PRAGMA table_info({table});").fetchall()
+            }
+            for col_name, ddl in cols.items():
+                if col_name not in existing:
+                    self._conn.execute(ddl)
 
     def close(self) -> None:
         with self._lock:
@@ -340,9 +352,10 @@ class Database:
                         INSERT INTO samples (
                             session_id, seq_no, recorded_at_utc, monotonic_sec, elapsed_sec,
                             dt_sec, gap_detected, combined_cpu_percent, combined_rss_bytes,
+                            combined_uss_bytes, memory_metric,
                             process_count, missing_process_count, monitor_cpu_percent,
                             monitor_rss_bytes, error_message
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             tick.session_id,
@@ -354,6 +367,8 @@ class Database:
                             int(tick.gap_detected),
                             tick.combined_cpu_percent,
                             tick.combined_rss_bytes,
+                            tick.combined_uss_bytes,
+                            tick.memory_metric,
                             tick.process_count,
                             tick.missing_process_count,
                             tick.monitor_cpu_percent,
@@ -367,8 +382,8 @@ class Database:
                             """
                             INSERT INTO process_samples (
                                 sample_id, session_id, pid, create_time, ppid, name,
-                                role, cpu_percent, rss_bytes, vms_bytes, status, error_message
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                role, cpu_percent, rss_bytes, uss_bytes, vms_bytes, status, error_message
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             [
                                 (
@@ -381,6 +396,7 @@ class Database:
                                     row.role,
                                     row.cpu_percent,
                                     row.rss_bytes,
+                                    row.uss_bytes,
                                     row.vms_bytes,
                                     row.status,
                                     row.error_message,
@@ -391,6 +407,77 @@ class Database:
                     return sample_id
             except sqlite3.Error as exc:
                 raise DatabaseError(f"Failed to store sample tick: {exc}") from exc
+
+    @staticmethod
+    def _row_to_process_sample(pr: sqlite3.Row) -> ProcessSampleRecord:
+        keys = pr.keys()
+        return ProcessSampleRecord(
+            pid=int(pr["pid"]),
+            create_time=float(pr["create_time"]),
+            ppid=int(pr["ppid"]) if pr["ppid"] is not None else None,
+            name=pr["name"],
+            role=pr["role"],
+            cpu_percent=float(pr["cpu_percent"]) if pr["cpu_percent"] is not None else None,
+            rss_bytes=int(pr["rss_bytes"]) if pr["rss_bytes"] is not None else None,
+            uss_bytes=(
+                int(pr["uss_bytes"])
+                if "uss_bytes" in keys and pr["uss_bytes"] is not None
+                else None
+            ),
+            vms_bytes=int(pr["vms_bytes"]) if pr["vms_bytes"] is not None else None,
+            status=pr["status"],
+            error_message=pr["error_message"],
+        )
+
+    @staticmethod
+    def _row_to_tick(
+        sr: sqlite3.Row,
+        process_rows: list[ProcessSampleRecord] | None = None,
+    ) -> TickSampleRecord:
+        keys = sr.keys()
+        return TickSampleRecord(
+            session_id=sr["session_id"],
+            seq_no=int(sr["seq_no"]),
+            recorded_at_utc=sr["recorded_at_utc"],
+            monotonic_sec=float(sr["monotonic_sec"]),
+            elapsed_sec=float(sr["elapsed_sec"]),
+            dt_sec=float(sr["dt_sec"]) if sr["dt_sec"] is not None else None,
+            gap_detected=bool(sr["gap_detected"]),
+            combined_cpu_percent=(
+                float(sr["combined_cpu_percent"])
+                if sr["combined_cpu_percent"] is not None
+                else None
+            ),
+            combined_rss_bytes=(
+                int(sr["combined_rss_bytes"])
+                if sr["combined_rss_bytes"] is not None
+                else None
+            ),
+            combined_uss_bytes=(
+                int(sr["combined_uss_bytes"])
+                if "combined_uss_bytes" in keys and sr["combined_uss_bytes"] is not None
+                else None
+            ),
+            memory_metric=(
+                str(sr["memory_metric"])
+                if "memory_metric" in keys and sr["memory_metric"]
+                else "RSS"
+            ),
+            process_count=int(sr["process_count"]),
+            missing_process_count=int(sr["missing_process_count"]),
+            monitor_cpu_percent=(
+                float(sr["monitor_cpu_percent"])
+                if sr["monitor_cpu_percent"] is not None
+                else None
+            ),
+            monitor_rss_bytes=(
+                int(sr["monitor_rss_bytes"])
+                if sr["monitor_rss_bytes"] is not None
+                else None
+            ),
+            error_message=sr["error_message"],
+            process_rows=process_rows if process_rows is not None else [],
+        )
 
     def get_session_samples(self, session_id: str, include_process_rows: bool = False) -> list[TickSampleRecord]:
         with self._lock:
@@ -416,61 +503,62 @@ class Database:
                     ).fetchall()
                     for pr in p_rows:
                         proc_by_sample.setdefault(int(pr["sample_id"]), []).append(
-                            ProcessSampleRecord(
-                                pid=int(pr["pid"]),
-                                create_time=float(pr["create_time"]),
-                                ppid=int(pr["ppid"]) if pr["ppid"] is not None else None,
-                                name=pr["name"],
-                                role=pr["role"],
-                                cpu_percent=float(pr["cpu_percent"]) if pr["cpu_percent"] is not None else None,
-                                rss_bytes=int(pr["rss_bytes"]) if pr["rss_bytes"] is not None else None,
-                                vms_bytes=int(pr["vms_bytes"]) if pr["vms_bytes"] is not None else None,
-                                status=pr["status"],
-                                error_message=pr["error_message"],
-                            )
+                            self._row_to_process_sample(pr)
                         )
 
-                result: list[TickSampleRecord] = []
-                for sr in sample_rows:
-                    sid = int(sr["id"])
-                    result.append(
-                        TickSampleRecord(
-                            session_id=sr["session_id"],
-                            seq_no=int(sr["seq_no"]),
-                            recorded_at_utc=sr["recorded_at_utc"],
-                            monotonic_sec=float(sr["monotonic_sec"]),
-                            elapsed_sec=float(sr["elapsed_sec"]),
-                            dt_sec=float(sr["dt_sec"]) if sr["dt_sec"] is not None else None,
-                            gap_detected=bool(sr["gap_detected"]),
-                            combined_cpu_percent=(
-                                float(sr["combined_cpu_percent"])
-                                if sr["combined_cpu_percent"] is not None
-                                else None
-                            ),
-                            combined_rss_bytes=(
-                                int(sr["combined_rss_bytes"])
-                                if sr["combined_rss_bytes"] is not None
-                                else None
-                            ),
-                            process_count=int(sr["process_count"]),
-                            missing_process_count=int(sr["missing_process_count"]),
-                            monitor_cpu_percent=(
-                                float(sr["monitor_cpu_percent"])
-                                if sr["monitor_cpu_percent"] is not None
-                                else None
-                            ),
-                            monitor_rss_bytes=(
-                                int(sr["monitor_rss_bytes"])
-                                if sr["monitor_rss_bytes"] is not None
-                                else None
-                            ),
-                            error_message=sr["error_message"],
-                            process_rows=proc_by_sample.get(sid, []),
-                        )
-                    )
-                return result
+                return [
+                    self._row_to_tick(sr, proc_by_sample.get(int(sr["id"]), []))
+                    for sr in sample_rows
+                ]
             except sqlite3.Error as exc:
                 raise DatabaseError(f"Failed to load samples for session {session_id}: {exc}") from exc
+
+    def get_session_samples_since(self, session_id: str, after_seq_no: int) -> list[TickSampleRecord]:
+        """Incremental read: load only tick summary rows newer than `after_seq_no`."""
+        with self._lock:
+            try:
+                sample_rows = self._conn.execute(
+                    """
+                    SELECT * FROM samples
+                    WHERE session_id = ? AND seq_no > ?
+                    ORDER BY seq_no ASC
+                    """,
+                    (session_id, after_seq_no),
+                ).fetchall()
+                return [self._row_to_tick(sr) for sr in sample_rows]
+            except sqlite3.Error as exc:
+                raise DatabaseError(
+                    f"Failed to load incremental samples for session {session_id}: {exc}"
+                ) from exc
+
+    def get_latest_tick_process_rows(self, session_id: str) -> list[ProcessSampleRecord]:
+        """Load per-process breakdown rows ONLY for the latest recorded tick."""
+        with self._lock:
+            try:
+                latest_sample = self._conn.execute(
+                    """
+                    SELECT id FROM samples
+                    WHERE session_id = ?
+                    ORDER BY seq_no DESC
+                    LIMIT 1
+                    """,
+                    (session_id,),
+                ).fetchone()
+                if latest_sample is None:
+                    return []
+                p_rows = self._conn.execute(
+                    """
+                    SELECT * FROM process_samples
+                    WHERE sample_id = ?
+                    ORDER BY role DESC, pid ASC
+                    """,
+                    (int(latest_sample["id"]),),
+                ).fetchall()
+                return [self._row_to_process_sample(pr) for pr in p_rows]
+            except sqlite3.Error as exc:
+                raise DatabaseError(
+                    f"Failed to load latest process rows for session {session_id}: {exc}"
+                ) from exc
 
     def get_session_sample_counts(self) -> dict[str, int]:
         with self._lock:
@@ -509,6 +597,8 @@ class Database:
                         s.gap_detected AS gap_detected,
                         s.combined_cpu_percent AS combined_cpu_percent,
                         s.combined_rss_bytes AS combined_rss_bytes,
+                        s.combined_uss_bytes AS combined_uss_bytes,
+                        s.memory_metric AS memory_metric,
                         s.process_count AS combined_process_count,
                         s.missing_process_count AS missing_process_count,
                         s.monitor_cpu_percent AS monitor_cpu_percent,
@@ -521,6 +611,7 @@ class Database:
                         ps.name AS proc_name,
                         ps.cpu_percent AS proc_cpu_percent,
                         ps.rss_bytes AS proc_rss_bytes,
+                        ps.uss_bytes AS proc_uss_bytes,
                         ps.vms_bytes AS proc_vms_bytes,
                         ps.status AS proc_status,
                         ps.error_message AS proc_error_message

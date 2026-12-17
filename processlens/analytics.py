@@ -79,6 +79,7 @@ class SessionStats:
     monitor_rss_mib_avg: float | None
     monitor_rss_mib_peak: float | None
     memory_growth: MemoryGrowthAssessment
+    memory_metric: str = "RSS"  # "USS" or "RSS"
 
 
 @dataclass(frozen=True)
@@ -138,10 +139,18 @@ def evaluate_memory_growth(
     cfg = config or GrowthConfig()
     cfg.validate()
 
-    valid = [
-        (s.elapsed_sec, s.combined_rss_bytes / BYTES_PER_MIB)
+    use_uss = bool(samples) and all(
+        s.memory_metric == "USS" and s.combined_uss_bytes is not None
         for s in samples
         if s.combined_rss_bytes is not None
+    )
+    valid = [
+        (
+            s.elapsed_sec,
+            (s.combined_uss_bytes if use_uss else s.combined_rss_bytes) / BYTES_PER_MIB,  # type: ignore[operator]
+        )
+        for s in samples
+        if (s.combined_uss_bytes if use_uss else s.combined_rss_bytes) is not None
     ]
     if len(valid) < 2:
         duration = valid[0][0] if valid else 0.0
@@ -247,7 +256,17 @@ def compute_session_stats(
 ) -> SessionStats:
     """Compute descriptive statistics for one session from its recorded ticks."""
     cpu_vals = [float(s.combined_cpu_percent) for s in samples if s.combined_cpu_percent is not None]
-    rss_vals = [float(s.combined_rss_bytes) / BYTES_PER_MIB for s in samples if s.combined_rss_bytes is not None]
+    use_uss = bool(samples) and all(
+        s.memory_metric == "USS" and s.combined_uss_bytes is not None
+        for s in samples
+        if s.combined_rss_bytes is not None
+    )
+    memory_metric = "USS" if use_uss and any(s.combined_uss_bytes is not None for s in samples) else "RSS"
+    rss_vals = [
+        float(s.combined_uss_bytes if memory_metric == "USS" else s.combined_rss_bytes) / BYTES_PER_MIB
+        for s in samples
+        if (s.combined_uss_bytes if memory_metric == "USS" else s.combined_rss_bytes) is not None
+    ]
 
     mon_cpu_vals = [float(s.monitor_cpu_percent) for s in samples if s.monitor_cpu_percent is not None]
     mon_rss_vals = [
@@ -271,6 +290,7 @@ def compute_session_stats(
         monitor_rss_mib_avg=(sum(mon_rss_vals) / len(mon_rss_vals)) if mon_rss_vals else None,
         monitor_rss_mib_peak=max(mon_rss_vals) if mon_rss_vals else None,
         memory_growth=evaluate_memory_growth(samples, config=growth_config),
+        memory_metric=memory_metric,
     )
 
 
@@ -369,9 +389,10 @@ def build_plain_english_result(stats: SessionStats) -> str:
         return f"Waiting for the first complete sample from {name} (initial priming reading is not saved)."
 
     duration_txt = format_duration_human(stats.duration_sec)
+    mem_label = "USS" if stats.memory_metric == "USS" else "RSS"
     line = (
         f"{name} averaged {stats.cpu.average:.1f}% CPU (peak {stats.cpu.peak:.1f}%) "
-        f"and {stats.rss_mib.average:,.0f} MiB memory (peak {stats.rss_mib.peak:,.0f} MiB) "
+        f"and {stats.rss_mib.average:,.0f} MiB {mem_label} memory (peak {stats.rss_mib.peak:,.0f} MiB) "
         f"over {duration_txt}."
     )
     if stats.memory_growth.flagged:
@@ -383,7 +404,10 @@ def compute_pair_comparison(
     run_a: SessionStats,
     run_b: SessionStats,
 ) -> list[dict[str, object]]:
-    """Compute side-by-side metrics and percent differences ((B - A) / A * 100) for two runs."""
+    """Compute side-by-side metrics and percent differences ((B - A) / A * 100) for two runs.
+
+    Duration intentionally omits percent difference.
+    """
 
     def _pct_diff(a_val: float | None, b_val: float | None) -> float | None:
         if a_val is None or b_val is None or a_val == 0.0:
@@ -391,15 +415,15 @@ def compute_pair_comparison(
         return ((b_val - a_val) / a_val) * 100.0
 
     rows_spec = [
-        ("CPU Average (%)", run_a.cpu.average, run_b.cpu.average),
-        ("CPU Peak (%)", run_a.cpu.peak, run_b.cpu.peak),
-        ("Memory Average (MiB)", run_a.rss_mib.average, run_b.rss_mib.average),
-        ("Memory Peak (MiB)", run_a.rss_mib.peak, run_b.rss_mib.peak),
-        ("Duration (s)", run_a.duration_sec, run_b.duration_sec),
+        ("CPU Average (%)", run_a.cpu.average, run_b.cpu.average, True),
+        ("CPU Peak (%)", run_a.cpu.peak, run_b.cpu.peak, True),
+        ("Memory Average (MiB)", run_a.rss_mib.average, run_b.rss_mib.average, True),
+        ("Memory Peak (MiB)", run_a.rss_mib.peak, run_b.rss_mib.peak, True),
+        ("Duration (s)", run_a.duration_sec, run_b.duration_sec, False),
     ]
     result: list[dict[str, object]] = []
-    for label, val_a, val_b in rows_spec:
-        pct = _pct_diff(val_a, val_b)
+    for label, val_a, val_b, show_pct in rows_spec:
+        pct = _pct_diff(val_a, val_b) if show_pct else None
         result.append(
             {
                 "metric": label,

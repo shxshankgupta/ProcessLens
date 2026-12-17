@@ -17,18 +17,22 @@ ProcessLens/
 ├── processlens/
 │   ├── __init__.py
 │   ├── models.py                 # Domain dataclasses, validation, and metric definitions
-│   ├── db.py                     # SQLite WAL persistence, crash recovery, export queries
-│   ├── sampler.py                # psutil discovery, PID+create_time matching, tick sampling
+│   ├── apps.py                   # .app bundle & WebKit grouping + cached group resolver
+│   ├── db.py                     # SQLite WAL persistence, incremental reads, crash recovery
+│   ├── sampler.py                # psutil discovery, PID+create_time matching, USS/RSS sampling
 │   ├── collector.py              # Single background collector thread & retry buffer
+│   ├── cache.py                  # IncrementalSessionStore (avoids full reloads on refresh)
 │   ├── analytics.py              # Descriptive stats (avg/peak/P95), growth check, comparison
 │   ├── export.py                 # Raw per-process CSV serialization
-│   ├── charts.py                 # Plotly CPU & RSS charts with monotonic gap breaks
+│   ├── charts.py                 # Dark-mode Plotly area & comparison bar charts
 │   └── demo.py                   # Clearly labelled [DEMO] synthetic sample sessions
 └── tests/
     ├── conftest.py               # Deterministic fake psutil.Process & monotonic clock
     ├── test_sampler.py
     ├── test_collector_and_db.py
     ├── test_analytics_and_export.py
+    ├── test_apps_and_ui.py
+    ├── test_step2_backend.py
     └── test_threading_and_charts.py
 ```
 
@@ -54,7 +58,7 @@ By default, ProcessLens stores data in `data/processlens.db` (override with `PRO
 
 ### 3. Explore the built-in Demo (clearly labelled)
 
-In the left sidebar, click **Load `[DEMO]` Sample Sessions** to populate two clearly labelled synthetic sessions:
+In the **Advanced** tab, click **Load `[DEMO]` Sample Runs** to populate two clearly labelled synthetic sessions:
 - `[DEMO] SampleWorker`: 480s multi-process session with child processes and a simulated 25s sleep gap.
 - `[DEMO] CacheService`: 420s session demonstrating a sustained RSS rise that triggers **Possible memory growth**.
 
@@ -88,7 +92,7 @@ pytest -v
 | Metric | Unit | Source | Notes |
 | --- | --- | --- | --- |
 | **CPU Usage (%)** | `%` (100% = 1 logical CPU fully utilized) | `psutil.Process.cpu_percent(interval=None)` | Uses cached `Process` handles keyed by `(pid, create_time)`. On an 8-core Mac, max theoretical combined CPU is `800%`. The initial `0.0%` priming reading is **never saved**. |
-| **Resident Memory (RSS)** | `MiB` (raw bytes stored in SQLite/CSV) | `psutil.Process.memory_info().rss` | Physical RAM pages resident in the process. When child processes are included, summing RSS across parent + children can count shared pages more than once. |
+| **Memory Usage (USS / RSS fallback)** | `MiB` (raw bytes stored in SQLite/CSV) | `psutil.Process.memory_full_info().uss` (fallback: `memory_info().rss`) | Private unshared RAM (`USS`) is recorded when readable (closer to Activity Monitor's Memory footprint). On macOS, `memory_full_info()` raises `AccessDenied` for most other GUI apps without elevated privileges, so ProcessLens caches the probe and falls back to `RSS` (clearly labelled). Summing `RSS` across helpers can count shared pages more than once. |
 | **Virtual Memory (VMS)** | `MiB` (raw bytes stored in SQLite/CSV) | `psutil.Process.memory_info().vms` | Mapped virtual address space recorded per process in exports for reference; not physical RAM usage. |
 | **Elapsed Time & Gaps** | `s` (seconds) + UTC ISO-8601 | `time.monotonic()` + UTC wall clock | Interval scheduling and deltas use a monotonic clock. Intervals exceeding `max(1.5 * interval_sec, interval_sec + 0.75s)` (sleep, pause/resume, host stalls) are marked `gap_detected` and rendered as line breaks. |
 | **Monitor Overhead** | `CPU (%)` and `RSS (MiB)` | `psutil.Process(os.getpid())` | Self-measurement of the ProcessLens Python process, tracked separately from the monitored target. |
@@ -123,7 +127,7 @@ Downloading a session CSV (`processlens_<session_id>.csv`) produces **raw per-pr
 
 - **macOS only**: Built and documented for local macOS monitoring; Windows is unsupported.
 - **No battery/energy metrics**: Does not read Apple power/energy impact metrics.
-- **Not identical to Activity Monitor**: Apple Activity Monitor reports `phys_footprint` (Memory column) and uses different sampling intervals/smoothing; ProcessLens uses `psutil` `RSS` and instantaneous delta windows.
+- **Not identical to Activity Monitor**: Apple Activity Monitor reports `phys_footprint` (Memory column) and uses different sampling intervals/smoothing; ProcessLens uses `psutil` `USS` (when readable, e.g., on self/owned debuggable processes) or `RSS` fallback (for other macOS GUI apps where `memory_full_info()` returns `AccessDenied`).
 - **Shared memory over-counting**: Summing `RSS` across parent and child processes counts shared libraries/pages in each process's total.
 - **macOS permissions**: Inspecting processes owned by `root` or other users without elevated privileges may return `access_denied` for those children/targets, which ProcessLens surfaces explicitly rather than failing silently.
 

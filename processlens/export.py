@@ -31,6 +31,9 @@ EXPORT_COLUMNS: tuple[str, ...] = (
     "combined_cpu_percent",
     "combined_rss_bytes",
     "combined_rss_mib",
+    "combined_uss_bytes",
+    "combined_uss_mib",
+    "memory_metric",
     "combined_process_count",
     "missing_process_count",
     "monitor_cpu_percent",
@@ -45,6 +48,8 @@ EXPORT_COLUMNS: tuple[str, ...] = (
     "proc_cpu_percent",
     "proc_rss_bytes",
     "proc_rss_mib",
+    "proc_uss_bytes",
+    "proc_uss_mib",
     "proc_vms_bytes",
     "proc_status",
     "proc_error_message",
@@ -67,6 +72,10 @@ def rows_to_csv(raw_rows: list[dict[str, Any]]) -> str:
         enriched["combined_rss_mib"] = (
             round(float(comb_rss) / BYTES_PER_MIB, 4) if comb_rss is not None else ""
         )
+        comb_uss = row.get("combined_uss_bytes")
+        enriched["combined_uss_mib"] = (
+            round(float(comb_uss) / BYTES_PER_MIB, 4) if comb_uss is not None else ""
+        )
         mon_rss = row.get("monitor_rss_bytes")
         enriched["monitor_rss_mib"] = (
             round(float(mon_rss) / BYTES_PER_MIB, 4) if mon_rss is not None else ""
@@ -74,6 +83,10 @@ def rows_to_csv(raw_rows: list[dict[str, Any]]) -> str:
         proc_rss = row.get("proc_rss_bytes")
         enriched["proc_rss_mib"] = (
             round(float(proc_rss) / BYTES_PER_MIB, 4) if proc_rss is not None else ""
+        )
+        proc_uss = row.get("proc_uss_bytes")
+        enriched["proc_uss_mib"] = (
+            round(float(proc_uss) / BYTES_PER_MIB, 4) if proc_uss is not None else ""
         )
         writer.writerow(enriched)
 

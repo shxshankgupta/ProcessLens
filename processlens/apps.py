@@ -301,3 +301,98 @@ def resolve_group_processes(
                 matched.append(proc)
 
     return matched
+
+
+class CachedGroupResolver:
+    """Fast incremental resolver for `.app` bundles and WebKit groups.
+
+    Avoids calling `proc.exe()` and `proc.name()` on all ~600 OS processes on every
+    sampling tick by caching immutable `(pid, create_time) -> (bundle, is_webkit)`.
+    """
+
+    def __init__(self, process_iter_fn: Callable[..., Any] = psutil.process_iter) -> None:
+        self._process_iter_fn = process_iter_fn
+        # (pid, create_time) -> (proc, ppid, direct_bundle, is_webkit)
+        self._known: dict[tuple[int, float], tuple[Any, int | None, tuple[str, str] | None, bool]] = {}
+
+    def resolve(self, group_type: str, bundle_path: str, include_children: bool = True) -> list[Any]:
+        procs_by_pid: dict[int, tuple[Any, int | None, bool]] = {}
+        direct_bundle: dict[int, tuple[str, str]] = {}
+        live_keys: set[tuple[int, float]] = set()
+
+        for proc in self._process_iter_fn(attrs=["pid", "ppid", "create_time"]):
+            try:
+                info = proc.info
+                pid = int(info["pid"])
+                ct_raw = info.get("create_time")
+                if ct_raw is None:
+                    continue
+                ct = float(ct_raw)
+                key = (pid, ct)
+                live_keys.add(key)
+                ppid = int(info["ppid"]) if info.get("ppid") is not None else None
+
+                cached = self._known.get(key)
+                if cached is None:
+                    try:
+                        exe = str(proc.exe() or "")
+                    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+                        exe = ""
+                    try:
+                        name = str(proc.name() or "")
+                    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+                        name = ""
+                    bundle = extract_outer_app_bundle(exe)
+                    webkit = is_webkit_process(name, exe)
+                    self._known[key] = (proc, ppid, bundle, webkit)
+                    cached_proc = proc
+                else:
+                    cached_proc, _, bundle, webkit = cached
+
+                procs_by_pid[pid] = (cached_proc, ppid, webkit)
+                if bundle is not None:
+                    direct_bundle[pid] = bundle
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+                continue
+
+        for stale in [k for k in self._known if k not in live_keys]:
+            self._known.pop(stale, None)
+
+        matched: list[Any] = []
+        for pid, (proc_handle, ppid, webkit) in procs_by_pid.items():
+            if group_type == "app_bundle":
+                if pid in direct_bundle and direct_bundle[pid][0] == bundle_path:
+                    matched.append(proc_handle)
+                    continue
+                if include_children:
+                    visited = {pid}
+                    cur = ppid
+                    while cur is not None and cur > 1 and cur not in visited:
+                        visited.add(cur)
+                        if cur in direct_bundle:
+                            if direct_bundle[cur][0] == bundle_path:
+                                matched.append(proc_handle)
+                            break
+                        parent_entry = procs_by_pid.get(cur)
+                        if parent_entry is None:
+                            break
+                        cur = parent_entry[1]
+            elif group_type == "webkit_group":
+                if pid in direct_bundle:
+                    continue
+                has_app_ancestor = False
+                visited = {pid}
+                cur = ppid
+                while cur is not None and cur > 1 and cur not in visited:
+                    visited.add(cur)
+                    if cur in direct_bundle:
+                        has_app_ancestor = True
+                        break
+                    parent_entry = procs_by_pid.get(cur)
+                    if parent_entry is None:
+                        break
+                    cur = parent_entry[1]
+                if not has_app_ancestor and webkit:
+                    matched.append(proc_handle)
+
+        return matched

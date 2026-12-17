@@ -17,6 +17,7 @@ from processlens.analytics import (
     format_duration_human,
 )
 from processlens.apps import discover_running_apps, filter_apps
+from processlens.cache import IncrementalSessionStore
 from processlens.charts import (
     build_compare_bars_chart,
     build_cpu_chart,
@@ -170,6 +171,14 @@ def _get_growth_config_from_state() -> GrowthConfig:
     )
 
 
+def _get_session_store() -> IncrementalSessionStore:
+    store = st.session_state.get("incremental_session_store")
+    if store is None:
+        store = IncrementalSessionStore()
+        st.session_state["incremental_session_store"] = store
+    return store
+
+
 def _render_session_view(
     session: SessionRecord,
     db: Database,
@@ -177,31 +186,52 @@ def _render_session_view(
     chart_key_prefix: str,
     is_live: bool = False,
 ) -> None:
-    samples = db.get_session_samples(session.id, include_process_rows=True)
-    stats = compute_session_stats(session, samples, growth_config=growth_cfg)
+    store = _get_session_store()
+    samples, latest_process_rows, _ = store.get_session_data(db, session.id)
+    stats = store.get_stats(session, samples, growth_cfg)
 
     latest = samples[-1] if samples else None
-    cpu_now = (
-        f"{latest.combined_cpu_percent:.1f}%"
-        if latest is not None and latest.combined_cpu_percent is not None
-        else "—"
-    )
-    mem_now = (
-        f"{latest.combined_rss_bytes / BYTES_PER_MIB:,.0f} MiB"
-        if latest is not None and latest.combined_rss_bytes is not None
-        else "—"
-    )
+    use_uss = stats.memory_metric == "USS"
+    mem_metric_label = "Private RAM (USS)" if use_uss else "Resident RAM (RSS fallback)"
+
     time_recorded = format_duration_human(stats.duration_sec) if samples else "0s"
-    proc_sub = f"{latest.process_count} process(es)" if latest is not None else "Priming..."
     sample_sub = f"{stats.total_ticks} sample(s) · {session.interval_sec:g}s step"
 
     c1, c2, c3 = st.columns(3)
-    with c1:
-        _render_card("CPU now", cpu_now, proc_sub if is_live else f"Avg {stats.cpu.average:.1f}%" if stats.cpu.average is not None else "")
-    with c2:
-        _render_card("Memory now", mem_now, "Resident RAM (RSS)")
-    with c3:
-        _render_card("Time recorded", time_recorded, sample_sub)
+    if is_live:
+        cpu_now = (
+            f"{latest.combined_cpu_percent:.1f}%"
+            if latest is not None and latest.combined_cpu_percent is not None
+            else "—"
+        )
+        raw_mem_now = (
+            (latest.combined_uss_bytes if use_uss else latest.combined_rss_bytes)
+            if latest is not None
+            else None
+        )
+        mem_now = f"{raw_mem_now / BYTES_PER_MIB:,.0f} MiB" if raw_mem_now is not None else "—"
+        proc_sub = f"{latest.process_count} process(es)" if latest is not None else "Priming..."
+        with c1:
+            _render_card("CPU now", cpu_now, proc_sub)
+        with c2:
+            _render_card("Memory now", mem_now, mem_metric_label)
+        with c3:
+            _render_card("Time recorded", time_recorded, sample_sub)
+    else:
+        cpu_avg_txt = f"{stats.cpu.average:.1f}%" if stats.cpu.average is not None else "—"
+        cpu_peak_sub = f"Peak {stats.cpu.peak:.1f}%" if stats.cpu.peak is not None else "No CPU samples"
+        mem_avg_txt = f"{stats.rss_mib.average:,.0f} MiB" if stats.rss_mib.average is not None else "—"
+        mem_peak_sub = (
+            f"Peak {stats.rss_mib.peak:,.0f} MiB · {mem_metric_label}"
+            if stats.rss_mib.peak is not None
+            else mem_metric_label
+        )
+        with c1:
+            _render_card("CPU average", cpu_avg_txt, cpu_peak_sub)
+        with c2:
+            _render_card("Memory average", mem_avg_txt, mem_peak_sub)
+        with c3:
+            _render_card("Time recorded", time_recorded, sample_sub)
 
     result_line = build_plain_english_result(stats)
     st.markdown(f'<div class="pl-result-line">{html.escape(result_line)}</div>', unsafe_allow_html=True)
@@ -213,24 +243,37 @@ def _render_session_view(
         )
         return
 
+    cpu_fig, mem_fig, helpers_fig = store.get_or_build_charts(
+        session=session,
+        ticks=samples,
+        latest_process_rows=latest_process_rows,
+        memory_metric=stats.memory_metric,
+        build_cpu_fn=build_cpu_chart,
+        build_mem_fn=build_memory_chart,
+        build_helpers_fn=build_top_helpers_chart,
+    )
+
     st.markdown('<div class="pl-chart-heading">CPU Usage (%)</div>', unsafe_allow_html=True)
     st.plotly_chart(
-        build_cpu_chart(session, samples),
+        cpu_fig,
         width="stretch",
         key=f"{chart_key_prefix}_cpu_{session.id}",
         config={"displayModeBar": False},
     )
 
-    st.markdown('<div class="pl-chart-heading">Memory Usage (MiB)</div>', unsafe_allow_html=True)
+    mem_heading = "Memory Usage (USS, MiB)" if use_uss else "Memory Usage (RSS fallback, MiB)"
+    st.markdown(f'<div class="pl-chart-heading">{mem_heading}</div>', unsafe_allow_html=True)
     st.plotly_chart(
-        build_memory_chart(session, samples),
+        mem_fig,
         width="stretch",
         key=f"{chart_key_prefix}_mem_{session.id}",
         config={"displayModeBar": False},
     )
 
-    st.markdown('<div class="pl-chart-heading">Top 5 Helpers (Memory MiB)</div>', unsafe_allow_html=True)
-    helpers_fig = build_top_helpers_chart(latest.process_rows if latest else [])
+    helpers_heading = (
+        "Top 5 Helpers (Memory USS MiB)" if use_uss else "Top 5 Helpers (Memory RSS MiB)"
+    )
+    st.markdown(f'<div class="pl-chart-heading">{helpers_heading}</div>', unsafe_allow_html=True)
     if helpers_fig is not None:
         st.plotly_chart(
             helpers_fig,
@@ -253,13 +296,13 @@ def _render_session_view(
             _render_card(
                 "Memory P95",
                 f"{stats.rss_mib.p95:,.0f} MiB" if stats.rss_mib.p95 is not None else "Not enough data",
-                "Resident RSS",
+                mem_metric_label,
             )
         with d3:
             _render_card(
-                "Gaps & Missing",
+                "Gaps & Denied",
                 f"{stats.gap_count} gaps",
-                f"{stats.missing_process_readings} skipped/denied reads",
+                f"{stats.missing_process_readings} denied/unavailable reads",
             )
         with d4:
             mon_cpu = f"{stats.monitor_cpu_avg:.2f}%" if stats.monitor_cpu_avg is not None else "—"
@@ -267,12 +310,12 @@ def _render_session_view(
             _render_card("Monitor Overhead", mon_cpu, f"Avg RSS {mon_rss}")
 
         st.caption(f"Memory trend check: {stats.memory_growth.label} — {stats.memory_growth.reason}")
-        if session.include_children:
+        if session.include_children and not use_uss:
             st.caption(
                 "Shared memory note: summing resident memory (RSS) across an app and its helpers can count shared memory pages more than once."
             )
 
-        if latest is not None and latest.process_rows:
+        if latest_process_rows:
             st.markdown("**Latest Tick Process Table**")
             proc_table = pd.DataFrame(
                 [
@@ -281,11 +324,12 @@ def _render_session_view(
                         "PID": int(pr.pid),
                         "Name": str(pr.name),
                         "CPU (%)": round(float(pr.cpu_percent), 1) if pr.cpu_percent is not None else None,
-                        "Memory (MiB)": round(float(pr.rss_bytes) / BYTES_PER_MIB, 1) if pr.rss_bytes is not None else None,
+                        "RSS (MiB)": round(float(pr.rss_bytes) / BYTES_PER_MIB, 1) if pr.rss_bytes is not None else None,
+                        "USS (MiB)": round(float(pr.uss_bytes) / BYTES_PER_MIB, 1) if pr.uss_bytes is not None else None,
                         "Status": str(pr.status),
                         "Note": str(pr.error_message or ""),
                     }
-                    for pr in latest.process_rows
+                    for pr in latest_process_rows
                 ]
             )
             st.dataframe(proc_table, width="stretch", hide_index=True)
@@ -534,8 +578,9 @@ def _render_compare_tab(db: Database, growth_cfg: GrowthConfig) -> None:
     samples_b = db.get_session_samples(sess_b.id, include_process_rows=False)
     comparison = compare_sessions([(sess_a, samples_a), (sess_b, samples_b)], growth_config=growth_cfg)
 
-    for warn in comparison.warnings:
-        st.warning(warn)
+    if comparison.warnings:
+        bullets = "\n".join(f"- {w}" for w in comparison.warnings)
+        st.warning(f"**Comparability warnings:**\n{bullets}")
 
     stats_a, stats_b = comparison.summaries[0], comparison.summaries[1]
     pair_rows = compute_pair_comparison(stats_a, stats_b)
@@ -574,7 +619,11 @@ def _render_compare_tab(db: Database, growth_cfg: GrowthConfig) -> None:
                 "Metric": str(r["metric"]),
                 "Run A": float(r["run_a"]) if r["run_a"] is not None else None,
                 "Run B": float(r["run_b"]) if r["run_b"] is not None else None,
-                "Difference (%)": f"{r['pct_diff']:+.1f}%" if r["pct_diff"] is not None else "N/A",
+                "Difference (%)": (
+                    "—"
+                    if r["metric"] == "Duration (s)"
+                    else (f"{r['pct_diff']:+.1f}%" if r["pct_diff"] is not None else "N/A")
+                ),
             }
             for r in pair_rows
         ]
@@ -637,6 +686,7 @@ def _render_saved_runs_tab(
         if st.button("Delete Run", disabled=is_active_target, width="stretch"):
             try:
                 db.delete_session(selected_session.id)
+                _get_session_store().invalidate(selected_session.id)
                 st.success(f"Deleted run `{selected_session.id}`.")
                 st.rerun()
             except (ActiveSessionExistsError, DatabaseError) as exc:
@@ -690,6 +740,9 @@ def _render_advanced_tab(db: Database, collector: BackgroundCollector) -> None:
         if st.button("Load [DEMO] Sample Runs", width="stretch"):
             try:
                 created = create_demo_sessions(db, replace_existing=True)
+                store = _get_session_store()
+                for d in created:
+                    store.invalidate(d.id)
                 st.success(f"Loaded {len(created)} `[DEMO]` run(s).")
                 st.rerun()
             except DatabaseError as exc:

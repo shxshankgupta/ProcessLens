@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import time
 from typing import Any, Callable
 
 import psutil
 
-from processlens.apps import resolve_group_processes
+from processlens.apps import CachedGroupResolver
 from processlens.db import utc_now_iso
 from processlens.models import GroupType, ProcessInfo, ProcessSampleRecord, TickSampleRecord
 
@@ -107,12 +108,17 @@ class SessionSampler:
         self._monitor_pid = monitor_pid if monitor_pid is not None else os.getpid()
         self.group_type: GroupType = group_type
         self.bundle_path = bundle_path
-        self._group_resolver = group_resolver or (
-            lambda gt, bp, inc: resolve_group_processes(gt, bp, include_children=inc)
-        )
+        if group_resolver is not None:
+            self._group_resolver = group_resolver
+        else:
+            self._cached_resolver = CachedGroupResolver()
+            self._group_resolver = self._cached_resolver.resolve
 
         self._proc_cache: dict[tuple[int, float], Any] = {}
+        self._proc_meta_cache: dict[tuple[int, float], tuple[str, int | None]] = {}
+        self._uss_readable: dict[tuple[int, float], bool] = {}
         self._primed_keys: set[tuple[int, float]] = set()
+        self._reported_zombie_keys: set[tuple[int, float]] = set()
         self._monitor_proc: Any | None = None
         self._monitor_primed: bool = False
         self.last_sample_monotonic: float | None = None
@@ -212,29 +218,71 @@ class SessionSampler:
         self._monitor_primed = False
         return self.prime(preserve_last_monotonic=True)
 
+    def _read_process_memory(
+        self, proc: Any, proc_key: tuple[int, float]
+    ) -> tuple[int, int | None, int]:
+        """Return `(rss_bytes, uss_bytes_or_none, vms_bytes)` probing USS once per process."""
+        can_uss = self._uss_readable.get(proc_key)
+        if can_uss is not False and hasattr(proc, "memory_full_info"):
+            try:
+                full = proc.memory_full_info()
+                uss_val = getattr(full, "uss", None)
+                if uss_val is not None:
+                    self._uss_readable[proc_key] = True
+                    return int(full.rss), int(uss_val), int(full.vms)
+                self._uss_readable[proc_key] = False
+            except (psutil.AccessDenied, AttributeError):
+                self._uss_readable[proc_key] = False
+        mem = proc.memory_info()
+        return int(mem.rss), None, int(mem.vms)
+
     def _sample_single_process(
         self,
         proc: Any,
         proc_key: tuple[int, float],
         role: str,
     ) -> tuple[ProcessSampleRecord, bool]:
-        """Collect CPU and memory metrics for one process. Returns (record, is_missing_or_error)."""
+        """Collect CPU and memory metrics for one process. Returns (record, is_denied_or_error)."""
         pid, create_time = proc_key
-        name = f"pid-{pid}"
-        ppid: int | None = None
-        try:
-            name = str(proc.name() or name)
-        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
-            pass
-        try:
-            raw_ppid = proc.ppid()
-            ppid = int(raw_ppid) if raw_ppid is not None else None
-        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
-            ppid = None
+        oneshot_ctx = proc.oneshot() if hasattr(proc, "oneshot") else contextlib.nullcontext()
+        with oneshot_ctx:
+            cached_meta = self._proc_meta_cache.get(proc_key)
+            if cached_meta is not None:
+                name, ppid = cached_meta
+            else:
+                name = f"pid-{pid}"
+                ppid = None
+                try:
+                    name = str(proc.name() or name)
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+                    pass
+                try:
+                    raw_ppid = proc.ppid()
+                    ppid = int(raw_ppid) if raw_ppid is not None else None
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+                    ppid = None
+                self._proc_meta_cache[proc_key] = (name, ppid)
 
-        try:
-            proc_status = str(proc.status())
-            if proc_status == getattr(psutil, "STATUS_ZOMBIE", "zombie"):
+            try:
+                proc_status = str(proc.status())
+                if proc_status == getattr(psutil, "STATUS_ZOMBIE", "zombie"):
+                    return (
+                        ProcessSampleRecord(
+                            pid=pid,
+                            create_time=create_time,
+                            ppid=ppid,
+                            name=name,
+                            role=role,  # type: ignore[arg-type]
+                            cpu_percent=None,
+                            rss_bytes=None,
+                            uss_bytes=None,
+                            vms_bytes=None,
+                            status="zombie",
+                            error_message="Process is in zombie state",
+                        ),
+                        False,
+                    )
+            except psutil.ZombieProcess:
                 return (
                     ProcessSampleRecord(
                         pid=pid,
@@ -244,89 +292,14 @@ class SessionSampler:
                         role=role,  # type: ignore[arg-type]
                         cpu_percent=None,
                         rss_bytes=None,
+                        uss_bytes=None,
                         vms_bytes=None,
                         status="zombie",
                         error_message="Process is in zombie state",
                     ),
-                    True,
+                    False,
                 )
-        except (psutil.NoSuchProcess, psutil.ZombieProcess):
-            return (
-                ProcessSampleRecord(
-                    pid=pid,
-                    create_time=create_time,
-                    ppid=ppid,
-                    name=name,
-                    role=role,  # type: ignore[arg-type]
-                    cpu_percent=None,
-                    rss_bytes=None,
-                    vms_bytes=None,
-                    status="exited",
-                    error_message="Process exited during sampling",
-                ),
-                True,
-            )
-        except (psutil.AccessDenied, OSError):
-            pass
-
-        try:
-            mem = proc.memory_info()
-            rss_bytes = int(mem.rss)
-            vms_bytes = int(mem.vms)
-        except psutil.NoSuchProcess:
-            return (
-                ProcessSampleRecord(
-                    pid=pid,
-                    create_time=create_time,
-                    ppid=ppid,
-                    name=name,
-                    role=role,  # type: ignore[arg-type]
-                    cpu_percent=None,
-                    rss_bytes=None,
-                    vms_bytes=None,
-                    status="exited",
-                    error_message="Process exited before memory read",
-                ),
-                True,
-            )
-        except psutil.ZombieProcess:
-            return (
-                ProcessSampleRecord(
-                    pid=pid,
-                    create_time=create_time,
-                    ppid=ppid,
-                    name=name,
-                    role=role,  # type: ignore[arg-type]
-                    cpu_percent=None,
-                    rss_bytes=None,
-                    vms_bytes=None,
-                    status="zombie",
-                    error_message="Zombie process",
-                ),
-                True,
-            )
-        except (psutil.AccessDenied, OSError) as exc:
-            return (
-                ProcessSampleRecord(
-                    pid=pid,
-                    create_time=create_time,
-                    ppid=ppid,
-                    name=name,
-                    role=role,  # type: ignore[arg-type]
-                    cpu_percent=None,
-                    rss_bytes=None,
-                    vms_bytes=None,
-                    status="access_denied",
-                    error_message=str(exc) or "Access denied",
-                ),
-                True,
-            )
-
-        if proc_key not in self._primed_keys:
-            # Prime new child process; never store initial empty 0.0% CPU reading.
-            try:
-                proc.cpu_percent(interval=None)
-                self._primed_keys.add(proc_key)
+            except psutil.NoSuchProcess:
                 return (
                     ProcessSampleRecord(
                         pid=pid,
@@ -335,14 +308,128 @@ class SessionSampler:
                         name=name,
                         role=role,  # type: ignore[arg-type]
                         cpu_percent=None,
-                        rss_bytes=rss_bytes,
-                        vms_bytes=vms_bytes,
-                        status="priming",
-                        error_message="Initial CPU baseline priming; CPU recorded on next tick",
+                        rss_bytes=None,
+                        uss_bytes=None,
+                        vms_bytes=None,
+                        status="exited",
+                        error_message="Process exited during sampling",
+                    ),
+                    True,
+                )
+            except (psutil.AccessDenied, OSError):
+                pass
+
+            try:
+                rss_bytes, uss_bytes, vms_bytes = self._read_process_memory(proc, proc_key)
+            except psutil.NoSuchProcess:
+                return (
+                    ProcessSampleRecord(
+                        pid=pid,
+                        create_time=create_time,
+                        ppid=ppid,
+                        name=name,
+                        role=role,  # type: ignore[arg-type]
+                        cpu_percent=None,
+                        rss_bytes=None,
+                        uss_bytes=None,
+                        vms_bytes=None,
+                        status="exited",
+                        error_message="Process exited before memory read",
+                    ),
+                    True,
+                )
+            except psutil.ZombieProcess:
+                return (
+                    ProcessSampleRecord(
+                        pid=pid,
+                        create_time=create_time,
+                        ppid=ppid,
+                        name=name,
+                        role=role,  # type: ignore[arg-type]
+                        cpu_percent=None,
+                        rss_bytes=None,
+                        uss_bytes=None,
+                        vms_bytes=None,
+                        status="zombie",
+                        error_message="Zombie process",
                     ),
                     False,
                 )
-            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError) as exc:
+            except (psutil.AccessDenied, OSError) as exc:
+                return (
+                    ProcessSampleRecord(
+                        pid=pid,
+                        create_time=create_time,
+                        ppid=ppid,
+                        name=name,
+                        role=role,  # type: ignore[arg-type]
+                        cpu_percent=None,
+                        rss_bytes=None,
+                        uss_bytes=None,
+                        vms_bytes=None,
+                        status="access_denied",
+                        error_message=str(exc) or "Access denied",
+                    ),
+                    True,
+                )
+
+            if proc_key not in self._primed_keys:
+                try:
+                    proc.cpu_percent(interval=None)
+                    self._primed_keys.add(proc_key)
+                    return (
+                        ProcessSampleRecord(
+                            pid=pid,
+                            create_time=create_time,
+                            ppid=ppid,
+                            name=name,
+                            role=role,  # type: ignore[arg-type]
+                            cpu_percent=None,
+                            rss_bytes=rss_bytes,
+                            uss_bytes=uss_bytes,
+                            vms_bytes=vms_bytes,
+                            status="priming",
+                            error_message="Initial CPU baseline priming; CPU recorded on next tick",
+                        ),
+                        False,
+                    )
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError) as exc:
+                    return (
+                        ProcessSampleRecord(
+                            pid=pid,
+                            create_time=create_time,
+                            ppid=ppid,
+                            name=name,
+                            role=role,  # type: ignore[arg-type]
+                            cpu_percent=None,
+                            rss_bytes=rss_bytes,
+                            uss_bytes=uss_bytes,
+                            vms_bytes=vms_bytes,
+                            status="error",
+                            error_message=str(exc),
+                        ),
+                        True,
+                    )
+
+            try:
+                cpu_val = float(proc.cpu_percent(interval=None))
+                return (
+                    ProcessSampleRecord(
+                        pid=pid,
+                        create_time=create_time,
+                        ppid=ppid,
+                        name=name,
+                        role=role,  # type: ignore[arg-type]
+                        cpu_percent=cpu_val,
+                        rss_bytes=rss_bytes,
+                        uss_bytes=uss_bytes,
+                        vms_bytes=vms_bytes,
+                        status="ok",
+                        error_message=None,
+                    ),
+                    False,
+                )
+            except psutil.NoSuchProcess:
                 return (
                     ProcessSampleRecord(
                         pid=pid,
@@ -352,74 +439,65 @@ class SessionSampler:
                         role=role,  # type: ignore[arg-type]
                         cpu_percent=None,
                         rss_bytes=rss_bytes,
+                        uss_bytes=uss_bytes,
                         vms_bytes=vms_bytes,
-                        status="error",
-                        error_message=str(exc),
+                        status="exited",
+                        error_message="Process exited during CPU read",
                     ),
                     True,
                 )
-
-        try:
-            cpu_val = float(proc.cpu_percent(interval=None))
-            return (
-                ProcessSampleRecord(
-                    pid=pid,
-                    create_time=create_time,
-                    ppid=ppid,
-                    name=name,
-                    role=role,  # type: ignore[arg-type]
-                    cpu_percent=cpu_val,
-                    rss_bytes=rss_bytes,
-                    vms_bytes=vms_bytes,
-                    status="ok",
-                    error_message=None,
-                ),
-                False,
-            )
-        except psutil.NoSuchProcess:
-            return (
-                ProcessSampleRecord(
-                    pid=pid,
-                    create_time=create_time,
-                    ppid=ppid,
-                    name=name,
-                    role=role,  # type: ignore[arg-type]
-                    cpu_percent=None,
-                    rss_bytes=rss_bytes,
-                    vms_bytes=vms_bytes,
-                    status="exited",
-                    error_message="Process exited during CPU read",
-                ),
-                True,
-            )
-        except (psutil.AccessDenied, psutil.ZombieProcess, OSError) as exc:
-            return (
-                ProcessSampleRecord(
-                    pid=pid,
-                    create_time=create_time,
-                    ppid=ppid,
-                    name=name,
-                    role=role,  # type: ignore[arg-type]
-                    cpu_percent=None,
-                    rss_bytes=rss_bytes,
-                    vms_bytes=vms_bytes,
-                    status="access_denied" if isinstance(exc, psutil.AccessDenied) else "error",
-                    error_message=str(exc) or type(exc).__name__,
-                ),
-                True,
-            )
+            except psutil.ZombieProcess:
+                return (
+                    ProcessSampleRecord(
+                        pid=pid,
+                        create_time=create_time,
+                        ppid=ppid,
+                        name=name,
+                        role=role,  # type: ignore[arg-type]
+                        cpu_percent=None,
+                        rss_bytes=rss_bytes,
+                        uss_bytes=uss_bytes,
+                        vms_bytes=vms_bytes,
+                        status="zombie",
+                        error_message="Zombie process",
+                    ),
+                    False,
+                )
+            except (psutil.AccessDenied, OSError) as exc:
+                return (
+                    ProcessSampleRecord(
+                        pid=pid,
+                        create_time=create_time,
+                        ppid=ppid,
+                        name=name,
+                        role=role,  # type: ignore[arg-type]
+                        cpu_percent=None,
+                        rss_bytes=rss_bytes,
+                        uss_bytes=uss_bytes,
+                        vms_bytes=vms_bytes,
+                        status="access_denied" if isinstance(exc, psutil.AccessDenied) else "error",
+                        error_message=str(exc) or type(exc).__name__,
+                    ),
+                    True,
+                )
 
     def _sample_monitor_self(self) -> tuple[float | None, int | None]:
         try:
             if self._monitor_proc is None:
                 self._monitor_proc = self._process_factory(self._monitor_pid)
-            rss = int(self._monitor_proc.memory_info().rss)
-            if not self._monitor_primed:
-                self._monitor_proc.cpu_percent(interval=None)
-                self._monitor_primed = True
-                return None, rss
-            cpu = float(self._monitor_proc.cpu_percent(interval=None))
-            return cpu, rss
+            oneshot_ctx = (
+                self._monitor_proc.oneshot()
+                if hasattr(self._monitor_proc, "oneshot")
+                else contextlib.nullcontext()
+            )
+            with oneshot_ctx:
+                rss = int(self._monitor_proc.memory_info().rss)
+                if not self._monitor_primed:
+                    self._monitor_proc.cpu_percent(interval=None)
+                    self._monitor_primed = True
+                    return None, rss
+                cpu = float(self._monitor_proc.cpu_percent(interval=None))
+                return cpu, rss
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
             return None, None
 
@@ -489,17 +567,9 @@ class SessionSampler:
                 active_keys.add(c_key)
                 cached_child = self._proc_cache.setdefault(c_key, child)
                 c_row, c_missing = self._sample_single_process(cached_child, c_key, role="child")
-                process_rows.append(c_row)
-                if c_missing:
-                    missing_count += 1
-                if c_row.error_message and c_row.status not in ("ok", "priming"):
-                    errors.append(f"child({c_pid}): {c_row.error_message}")
+                missing_count += self._handle_child_row(c_row, c_key, "child", process_rows, errors)
 
-        # Prune exited children from process cache so memory does not grow unboundedly.
-        stale_keys = [k for k in self._proc_cache if k not in active_keys]
-        for k in stale_keys:
-            self._proc_cache.pop(k, None)
-            self._primed_keys.discard(k)
+        self._prune_caches(active_keys)
 
         return self._build_tick_record(
             session_id=session_id,
@@ -513,6 +583,39 @@ class SessionSampler:
             missing_count=missing_count,
             errors=errors,
         ), True
+
+    def _handle_child_row(
+        self,
+        row: ProcessSampleRecord,
+        proc_key: tuple[int, float],
+        role: str,
+        process_rows: list[ProcessSampleRecord],
+        errors: list[str],
+    ) -> int:
+        """Append row, report a zombie child at most once, and return denied/error increment (0 or 1)."""
+        if row.status == "zombie":
+            if proc_key not in self._reported_zombie_keys:
+                self._reported_zombie_keys.add(proc_key)
+                row.error_message = "Process is in zombie state (reported once)"
+                errors.append(f"{role}({row.pid}): {row.error_message}")
+                process_rows.append(row)
+            else:
+                row.error_message = None
+                process_rows.append(row)
+            return 0  # Do not count zombie as a denied/missing read
+
+        process_rows.append(row)
+        if row.error_message and row.status not in ("ok", "priming"):
+            errors.append(f"{role}({row.pid}): {row.error_message}")
+        return 1 if row.status in ("access_denied", "exited", "error") else 0
+
+    def _prune_caches(self, active_keys: set[tuple[int, float]]) -> None:
+        stale_keys = [k for k in self._proc_cache if k not in active_keys]
+        for k in stale_keys:
+            self._proc_cache.pop(k, None)
+            self._proc_meta_cache.pop(k, None)
+            self._uss_readable.pop(k, None)
+            self._primed_keys.discard(k)
 
     def _sample_group_tick(
         self,
@@ -541,6 +644,7 @@ class SessionSampler:
         process_rows: list[ProcessSampleRecord] = []
         active_keys: set[tuple[int, float]] = set()
         missing_count = 0
+        non_zombie_live = 0
         errors: list[str] = []
 
         for proc in members:
@@ -554,22 +658,21 @@ class SessionSampler:
                 continue
             active_keys.add(p_key)
             cached = self._proc_cache.setdefault(p_key, proc)
-            role = "root" if (p_pid == self.target_pid and abs(p_ct - self.target_create_time) <= CREATE_TIME_TOLERANCE_SEC) else "child"
-            row, is_missing = self._sample_single_process(cached, p_key, role=role)
-            if row.status in ("exited", "zombie"):
+            role = (
+                "root"
+                if (p_pid == self.target_pid and abs(p_ct - self.target_create_time) <= CREATE_TIME_TOLERANCE_SEC)
+                else "child"
+            )
+            row, _ = self._sample_single_process(cached, p_key, role=role)
+            if row.status == "exited":
                 continue
-            process_rows.append(row)
-            if is_missing:
-                missing_count += 1
-            if row.error_message and row.status not in ("ok", "priming"):
-                errors.append(f"{role}({p_pid}): {row.error_message}")
+            if row.status != "zombie":
+                non_zombie_live += 1
+            missing_count += self._handle_child_row(row, p_key, role, process_rows, errors)
 
-        stale_keys = [k for k in self._proc_cache if k not in active_keys]
-        for k in stale_keys:
-            self._proc_cache.pop(k, None)
-            self._primed_keys.discard(k)
+        self._prune_caches(active_keys)
 
-        if not process_rows:
+        if non_zombie_live == 0:
             return None, False
 
         return self._build_tick_record(
@@ -600,10 +703,18 @@ class SessionSampler:
         errors: list[str],
     ) -> TickSampleRecord:
         cpu_values = [r.cpu_percent for r in process_rows if r.cpu_percent is not None]
-        rss_values = [r.rss_bytes for r in process_rows if r.rss_bytes is not None]
+        rss_rows = [r for r in process_rows if r.rss_bytes is not None]
 
         combined_cpu = sum(cpu_values) if cpu_values else None
-        combined_rss = sum(rss_values) if rss_values else None
+        combined_rss = sum(r.rss_bytes for r in rss_rows if r.rss_bytes is not None) if rss_rows else None
+
+        if rss_rows and all(r.uss_bytes is not None for r in rss_rows):
+            combined_uss: int | None = sum(r.uss_bytes for r in rss_rows if r.uss_bytes is not None)
+            memory_metric = "USS"
+        else:
+            combined_uss = None
+            memory_metric = "RSS"
+
         monitor_cpu, monitor_rss = self._sample_monitor_self()
 
         return TickSampleRecord(
@@ -616,6 +727,8 @@ class SessionSampler:
             gap_detected=gap_detected,
             combined_cpu_percent=combined_cpu,
             combined_rss_bytes=combined_rss,
+            combined_uss_bytes=combined_uss,
+            memory_metric=memory_metric,
             process_count=len(process_rows),
             missing_process_count=missing_count,
             monitor_cpu_percent=monitor_cpu,
