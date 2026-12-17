@@ -47,83 +47,9 @@ from processlens.models import (
     SessionConfig,
     SessionRecord,
 )
+from processlens.theme import SPACING, build_streamlit_css
 
 DEFAULT_DB_PATH = Path(os.environ.get("PROCESSLENS_DB_PATH", "data/processlens.db"))
-
-DARK_CARD_CSS = """
-<style>
-.block-container {
-    max-width: 1360px;
-    padding-top: 1.5rem;
-    padding-bottom: 2.5rem;
-}
-.pl-header-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 1rem;
-    margin-bottom: 0.75rem;
-}
-.pl-app-title {
-    font-size: 1.55rem;
-    font-weight: 700;
-    color: #F9FAFB;
-    margin: 0;
-    line-height: 1.25;
-}
-.pl-subtitle {
-    font-size: 0.9rem;
-    color: #9CA3AF;
-    margin: 0.15rem 0 0 0;
-}
-.pl-card {
-    background: #111827;
-    border: 1px solid #1F2937;
-    border-radius: 10px;
-    padding: 0.95rem 1.1rem;
-    min-height: 92px;
-    box-sizing: border-box;
-}
-.pl-card-label {
-    font-size: 0.78rem;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: #9CA3AF;
-    margin-bottom: 0.35rem;
-}
-.pl-card-value {
-    font-size: 1.65rem;
-    font-weight: 700;
-    color: #F9FAFB;
-    line-height: 1.2;
-    word-break: break-word;
-}
-.pl-card-sub {
-    font-size: 0.8rem;
-    color: #9CA3AF;
-    margin-top: 0.25rem;
-}
-.pl-result-line {
-    background: #111827;
-    border-left: 3px solid #3B82F6;
-    border-top: 1px solid #1F2937;
-    border-right: 1px solid #1F2937;
-    border-bottom: 1px solid #1F2937;
-    border-radius: 8px;
-    padding: 0.85rem 1rem;
-    color: #E5E7EB;
-    font-size: 0.96rem;
-    margin: 0.75rem 0 0.9rem 0;
-}
-.pl-chart-heading {
-    font-size: 0.95rem;
-    font-weight: 600;
-    color: #E5E7EB;
-    margin: 0.85rem 0 0.15rem 0;
-}
-</style>
-"""
 
 
 @st.cache_resource
@@ -253,36 +179,39 @@ def _render_session_view(
         build_helpers_fn=build_top_helpers_chart,
     )
 
-    st.markdown('<div class="pl-chart-heading">CPU Usage (%)</div>', unsafe_allow_html=True)
-    st.plotly_chart(
-        cpu_fig,
-        width="stretch",
-        key=f"{chart_key_prefix}_cpu_{session.id}",
-        config={"displayModeBar": False},
-    )
+    with st.container(border=True):
+        st.markdown('<div class="pl-chart-card-title">CPU Usage (%)</div>', unsafe_allow_html=True)
+        st.plotly_chart(
+            cpu_fig,
+            width="stretch",
+            key=f"{chart_key_prefix}_cpu_{session.id}",
+            config={"displayModeBar": False},
+        )
 
     mem_heading = "Memory Usage (USS, MiB)" if use_uss else "Memory Usage (RSS fallback, MiB)"
-    st.markdown(f'<div class="pl-chart-heading">{mem_heading}</div>', unsafe_allow_html=True)
-    st.plotly_chart(
-        mem_fig,
-        width="stretch",
-        key=f"{chart_key_prefix}_mem_{session.id}",
-        config={"displayModeBar": False},
-    )
+    with st.container(border=True):
+        st.markdown(f'<div class="pl-chart-card-title">{mem_heading}</div>', unsafe_allow_html=True)
+        st.plotly_chart(
+            mem_fig,
+            width="stretch",
+            key=f"{chart_key_prefix}_mem_{session.id}",
+            config={"displayModeBar": False},
+        )
 
     helpers_heading = (
         "Top 5 Helpers (Memory USS MiB)" if use_uss else "Top 5 Helpers (Memory RSS MiB)"
     )
-    st.markdown(f'<div class="pl-chart-heading">{helpers_heading}</div>', unsafe_allow_html=True)
-    if helpers_fig is not None:
-        st.plotly_chart(
-            helpers_fig,
-            width="stretch",
-            key=f"{chart_key_prefix}_helpers_{session.id}",
-            config={"displayModeBar": False},
-        )
-    else:
-        st.caption("No helper processes recorded in the latest tick.")
+    with st.container(border=True):
+        st.markdown(f'<div class="pl-chart-card-title">{helpers_heading}</div>', unsafe_allow_html=True)
+        if helpers_fig is not None:
+            st.plotly_chart(
+                helpers_fig,
+                width="stretch",
+                key=f"{chart_key_prefix}_helpers_{session.id}",
+                config={"displayModeBar": False},
+            )
+        else:
+            st.caption("No helper processes recorded in the latest tick.")
 
     with st.expander("Details", expanded=False):
         d1, d2, d3, d4 = st.columns(4)
@@ -332,7 +261,12 @@ def _render_session_view(
                     for pr in latest_process_rows
                 ]
             )
-            st.dataframe(proc_table, width="stretch", hide_index=True)
+            st.dataframe(
+                proc_table,
+                width="stretch",
+                hide_index=True,
+                row_height=SPACING["table_row_height_px"],
+            )
 
         error_ticks = [s for s in samples if s.error_message]
         if error_ticks:
@@ -342,7 +276,7 @@ def _render_session_view(
 
 
 def _render_home_table(db: Database, collector: BackgroundCollector) -> None:
-    st.markdown("**Running macOS Apps**")
+    st.markdown('<div class="pl-section-title">Running macOS Apps</div>', unsafe_allow_html=True)
     st.caption(
         "Processes are grouped by `.app` bundle (including helpers). Safari WebKit processes without verified ownership are listed separately."
     )
@@ -415,7 +349,8 @@ def _render_home_table(db: Database, collector: BackgroundCollector) -> None:
     event = st.dataframe(
         df,
         width="stretch",
-        height=400,
+        height=440,
+        row_height=SPACING["table_row_height_px"],
         hide_index=True,
         on_select="rerun",
         selection_mode="single-row",
@@ -491,8 +426,8 @@ def _render_recording_view(
     with col_title:
         status_txt = "Recording" if active.status == "running" else "Paused"
         st.markdown(
-            f'<h2 class="pl-app-title">{html.escape(active.process_name)}</h2>'
-            f'<p class="pl-subtitle">{status_txt} · {active.interval_sec:g}s interval · Session {active.id}</p>',
+            f'<h2 class="pl-section-title">{html.escape(active.process_name)}</h2>'
+            f'<p class="pl-section-sub">{status_txt} · {active.interval_sec:g}s interval · Session {active.id}</p>',
             unsafe_allow_html=True,
         )
     with col_pause:
@@ -511,6 +446,7 @@ def _render_recording_view(
                 except (InvalidSessionStateError, ProcessNotFoundError, DatabaseError) as exc:
                     st.error(str(exc))
     with col_stop:
+        st.markdown('<div class="pl-stop-marker"></div>', unsafe_allow_html=True)
         if st.button("Stop", width="stretch"):
             try:
                 stopped = collector.stop_session()
@@ -597,21 +533,23 @@ def _render_compare_tab(db: Database, growth_cfg: GrowthConfig) -> None:
 
     col_chart_cpu, col_chart_mem = st.columns(2)
     with col_chart_cpu:
-        st.markdown('<div class="pl-chart-heading">CPU Comparison (%)</div>', unsafe_allow_html=True)
-        st.plotly_chart(
-            build_compare_bars_chart(stats_a, stats_b, metric="cpu"),
-            width="stretch",
-            key="cmp_bar_cpu",
-            config={"displayModeBar": False},
-        )
+        with st.container(border=True):
+            st.markdown('<div class="pl-chart-card-title">CPU Comparison (%)</div>', unsafe_allow_html=True)
+            st.plotly_chart(
+                build_compare_bars_chart(stats_a, stats_b, metric="cpu"),
+                width="stretch",
+                key="cmp_bar_cpu",
+                config={"displayModeBar": False},
+            )
     with col_chart_mem:
-        st.markdown('<div class="pl-chart-heading">Memory Comparison (MiB)</div>', unsafe_allow_html=True)
-        st.plotly_chart(
-            build_compare_bars_chart(stats_a, stats_b, metric="mem"),
-            width="stretch",
-            key="cmp_bar_mem",
-            config={"displayModeBar": False},
-        )
+        with st.container(border=True):
+            st.markdown('<div class="pl-chart-card-title">Memory Comparison (MiB)</div>', unsafe_allow_html=True)
+            st.plotly_chart(
+                build_compare_bars_chart(stats_a, stats_b, metric="mem"),
+                width="stretch",
+                key="cmp_bar_mem",
+                config={"displayModeBar": False},
+            )
 
     diff_df = pd.DataFrame(
         [
@@ -628,7 +566,12 @@ def _render_compare_tab(db: Database, growth_cfg: GrowthConfig) -> None:
             for r in pair_rows
         ]
     )
-    st.dataframe(diff_df, width="stretch", hide_index=True)
+    st.dataframe(
+        diff_df,
+        width="stretch",
+        hide_index=True,
+        row_height=SPACING["table_row_height_px"],
+    )
     st.caption(comparison.disclaimer)
 
 
@@ -661,7 +604,12 @@ def _render_saved_runs_tab(
                 "Started (UTC)": str(s.started_at_utc),
             }
         )
-    st.dataframe(pd.DataFrame(table_rows), width="stretch", hide_index=True)
+    st.dataframe(
+        pd.DataFrame(table_rows),
+        width="stretch",
+        hide_index=True,
+        row_height=SPACING["table_row_height_px"],
+    )
 
     labels = {_format_run_label(s, counts.get(s.id, 0)): s for s in sessions}
     selected_label = st.selectbox("Inspect, export, or delete a saved run", list(labels.keys()))
@@ -776,7 +724,7 @@ def _render_advanced_tab(db: Database, collector: BackgroundCollector) -> None:
 
 def main() -> None:
     st.set_page_config(page_title="ProcessLens", page_icon="🔍", layout="wide")
-    st.markdown(DARK_CARD_CSS, unsafe_allow_html=True)
+    st.markdown(build_streamlit_css(), unsafe_allow_html=True)
 
     try:
         db = get_database()

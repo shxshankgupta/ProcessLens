@@ -1,19 +1,16 @@
-"""Plotly chart builders for ProcessLens (dark theme, fast rendering, area & bar charts)."""
+"""Plotly chart builders for ProcessLens styled exclusively via processlens.theme."""
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Sequence
 
 import plotly.graph_objects as go
 
 from processlens.analytics import SessionStats
 from processlens.models import BYTES_PER_MIB, ProcessSampleRecord, SessionRecord, TickSampleRecord
+from processlens.theme import CHART_COLORS, COLORS, get_plotly_base_layout
 
-DARK_PAPER_BG = "rgba(0,0,0,0)"
-DARK_PLOT_BG = "#111827"
-GRID_COLOR = "rgba(148, 163, 184, 0.14)"
-TEXT_COLOR = "#D1D5DB"
 _LOCAL_TZ = datetime.now().astimezone().tzinfo
 _DT_CACHE: dict[str, datetime] = {}
 
@@ -46,12 +43,98 @@ def _select_max_6_ticks(
     return [xs[i] for i in indices], [labels[i] for i in indices]
 
 
+def _fritsch_carlson_smooth(
+    seg_x: list[datetime | float],
+    seg_y: list[float],
+    subdivisions: int = 4,
+) -> tuple[list[datetime | float], list[float]]:
+    """Interpolate a contiguous segment smoothly without overshooting real sample values.
+
+    Uses Fritsch-Carlson monotone piecewise cubic Hermite interpolation so every
+    interpolated value remains strictly bounded by `[min(y_i, y_{i+1}), max(y_i, y_{i+1})]`.
+    """
+    n = len(seg_y)
+    if n <= 2 or subdivisions <= 1:
+        return list(seg_x), list(seg_y)
+
+    is_dt = isinstance(seg_x[0], datetime)
+    if is_dt:
+        t0 = seg_x[0]  # type: ignore[assignment]
+        tx = [(x - t0).total_seconds() for x in seg_x]  # type: ignore[operator]
+    else:
+        tx = [float(x) for x in seg_x]
+
+    # Guard non-increasing timestamps
+    for i in range(1, n):
+        if tx[i] <= tx[i - 1]:
+            return list(seg_x), list(seg_y)
+
+    dx = [tx[i + 1] - tx[i] for i in range(n - 1)]
+    secants = [(seg_y[i + 1] - seg_y[i]) / dx[i] for i in range(n - 1)]
+
+    tangents = [0.0] * n
+    tangents[0] = secants[0]
+    tangents[-1] = secants[-1]
+    for i in range(1, n - 1):
+        if secants[i - 1] * secants[i] <= 0.0:
+            tangents[i] = 0.0
+        else:
+            w1 = 2.0 * dx[i] + dx[i - 1]
+            w2 = dx[i] + 2.0 * dx[i - 1]
+            tangents[i] = (w1 + w2) / (w1 / secants[i - 1] + w2 / secants[i])
+
+    # Fritsch-Carlson monotonicity clamp guarantees zero overshoot
+    for i in range(n - 1):
+        if secants[i] == 0.0:
+            tangents[i] = 0.0
+            tangents[i + 1] = 0.0
+        else:
+            alpha = tangents[i] / secants[i]
+            beta = tangents[i + 1] / secants[i]
+            hypot2 = alpha * alpha + beta * beta
+            if hypot2 > 9.0:
+                tau = 3.0 / (hypot2 ** 0.5)
+                tangents[i] = tau * alpha * secants[i]
+                tangents[i + 1] = tau * beta * secants[i]
+
+    out_x: list[datetime | float] = []
+    out_y: list[float] = []
+    for i in range(n - 1):
+        h = dx[i]
+        y0, y1 = seg_y[i], seg_y[i + 1]
+        m0, m1 = tangents[i], tangents[i + 1]
+        lo, hi = (y0, y1) if y0 <= y1 else (y1, y0)
+        for step in range(subdivisions):
+            s = step / subdivisions
+            s2 = s * s
+            s3 = s2 * s
+            h00 = 2.0 * s3 - 3.0 * s2 + 1.0
+            h10 = s3 - 2.0 * s2 + s
+            h01 = -2.0 * s3 + 3.0 * s2
+            h11 = s3 - s2
+            val = h00 * y0 + h10 * h * m0 + h01 * y1 + h11 * h * m1
+            if val < lo:
+                val = lo
+            elif val > hi:
+                val = hi
+            dt_sec = tx[i] + s * h
+            out_x.append((t0 + timedelta(seconds=dt_sec)) if is_dt else dt_sec)  # type: ignore[operator]
+            out_y.append(round(val, 2))
+
+    out_x.append(seg_x[-1])
+    out_y.append(seg_y[-1])
+    return out_x, out_y
+
+
 def _build_single_area_series(
     samples: Sequence[TickSampleRecord],
     value_fn,
 ) -> tuple[list[datetime | float], list[float | None], list[datetime | float], list[str]]:
-    xs: list[datetime | float] = []
-    ys: list[float | None] = []
+    segments_x: list[list[datetime | float]] = []
+    segments_y: list[list[float]] = []
+    cur_x: list[datetime | float] = []
+    cur_y: list[float] = []
+
     valid_xs: list[datetime | float] = []
     valid_labels: list[str] = []
 
@@ -60,14 +143,39 @@ def _build_single_area_series(
         x_pt: datetime | float = dt_obj if dt_obj is not None else s.elapsed_sec
         time_txt = dt_obj.strftime("%H:%M:%S") if dt_obj is not None else f"{s.elapsed_sec:.0f}s"
 
-        if s.gap_detected and idx > 0:
-            xs.append(x_pt)
-            ys.append(None)
+        val = value_fn(s)
+        if s.gap_detected and idx > 0 and cur_x:
+            segments_x.append(cur_x)
+            segments_y.append(cur_y)
+            cur_x = []
+            cur_y = []
 
-        xs.append(x_pt)
-        ys.append(value_fn(s))
+        if val is None:
+            if cur_x:
+                segments_x.append(cur_x)
+                segments_y.append(cur_y)
+                cur_x = []
+                cur_y = []
+        else:
+            cur_x.append(x_pt)
+            cur_y.append(float(val))
+
         valid_xs.append(x_pt)
         valid_labels.append(time_txt)
+
+    if cur_x:
+        segments_x.append(cur_x)
+        segments_y.append(cur_y)
+
+    xs: list[datetime | float] = []
+    ys: list[float | None] = []
+    for seg_idx, (sx, sy) in enumerate(zip(segments_x, segments_y)):
+        if seg_idx > 0:
+            xs.append(sx[0])
+            ys.append(None)
+        smooth_x, smooth_y = _fritsch_carlson_smooth(sx, sy, subdivisions=4)
+        xs.extend(smooth_x)
+        ys.extend(smooth_y)
 
     tick_vals, tick_texts = _select_max_6_ticks(valid_xs, valid_labels)
     return xs, ys, tick_vals, tick_texts
@@ -80,19 +188,23 @@ def _build_area_figure(
     tick_vals: list[datetime | float],
     tick_texts: list[str],
     line_color: str,
-    fill_color: str,
+    fill_top: str,
+    fill_bottom: str,
     yaxis_title: str,
     hovertemplate: str,
 ) -> go.Figure:
-    xaxis_cfg: dict[str, object] = {
-        "showgrid": False,
-        "tickfont": {"color": TEXT_COLOR, "size": 11},
-        "zeroline": False,
-    }
+    xaxis_cfg: dict[str, object] = {}
     if tick_vals:
         xaxis_cfg["tickmode"] = "array"
         xaxis_cfg["tickvals"] = tick_vals
         xaxis_cfg["ticktext"] = tick_texts
+
+    layout = get_plotly_base_layout(
+        height=300,
+        yaxis_title=yaxis_title,
+        xaxis_cfg=xaxis_cfg,
+        showlegend=False,
+    )
 
     return go.Figure(
         data=[
@@ -101,36 +213,22 @@ def _build_area_figure(
                 y=ys,
                 mode="lines",
                 fill="tozeroy",
-                fillcolor=fill_color,
-                line={"color": line_color, "width": 2.2},
+                fillgradient={
+                    "type": "vertical",
+                    "colorscale": [[0.0, fill_bottom], [1.0, fill_top]],
+                },
+                line={"color": line_color, "width": 2.2, "shape": "linear"},
                 connectgaps=False,
                 hovertemplate=hovertemplate,
             )
         ],
-        layout={
-            "title": None,
-            "showlegend": False,
-            "height": 300,
-            "paper_bgcolor": DARK_PAPER_BG,
-            "plot_bgcolor": DARK_PLOT_BG,
-            "font": {"color": TEXT_COLOR, "size": 12},
-            "margin": {"l": 52, "r": 18, "t": 12, "b": 38},
-            "xaxis": xaxis_cfg,
-            "yaxis": {
-                "title": yaxis_title,
-                "gridcolor": GRID_COLOR,
-                "zeroline": False,
-                "rangemode": "tozero",
-                "tickfont": {"color": TEXT_COLOR, "size": 11},
-            },
-            "hovermode": "x",
-        },
+        layout=layout,
         skip_invalid=True,
     )
 
 
 def build_cpu_chart(session: SessionRecord, samples: Sequence[TickSampleRecord]) -> go.Figure:
-    """Full-width 300px CPU area chart: one line, no ProcessLens line, no legend, <= 6 time labels."""
+    """Full-width 300px CPU area chart: smooth bounded curve, gradient fill, <= 6 time labels."""
     del session
     xs, ys, tick_vals, tick_texts = _build_single_area_series(
         samples,
@@ -141,10 +239,11 @@ def build_cpu_chart(session: SessionRecord, samples: Sequence[TickSampleRecord])
         ys=ys,
         tick_vals=tick_vals,
         tick_texts=tick_texts,
-        line_color="#3B82F6",
-        fill_color="rgba(59, 130, 246, 0.22)",
+        line_color=CHART_COLORS["cpu_line"],
+        fill_top=CHART_COLORS["cpu_fill_top"],
+        fill_bottom=CHART_COLORS["cpu_fill_bottom"],
         yaxis_title="CPU (%)",
-        hovertemplate="%{x|%H:%M:%S} · %{y:.1f}%<extra></extra>",
+        hovertemplate="%{x|%H:%M:%S}<br><b>%{y:.1f}%</b><extra></extra>",
     )
 
 
@@ -168,10 +267,11 @@ def build_memory_chart(
         ys=ys,
         tick_vals=tick_vals,
         tick_texts=tick_texts,
-        line_color="#10B981",
-        fill_color="rgba(16, 185, 129, 0.22)",
+        line_color=CHART_COLORS["mem_line"],
+        fill_top=CHART_COLORS["mem_fill_top"],
+        fill_bottom=CHART_COLORS["mem_fill_bottom"],
         yaxis_title=y_label,
-        hovertemplate="%{x|%H:%M:%S} · %{y:,.1f} MiB<extra></extra>",
+        hovertemplate="%{x|%H:%M:%S}<br><b>%{y:,.1f} MiB</b><extra></extra>",
     )
 
 
@@ -188,7 +288,7 @@ def build_top_helpers_chart(
     process_rows: Sequence[ProcessSampleRecord],
     memory_metric: str = "RSS",
 ) -> go.Figure | None:
-    """Horizontal bar chart of top 5 helpers by memory (MiB) with no legend."""
+    """Horizontal bar chart of top 5 helpers by memory (MiB) styled with purple bars."""
     top = get_top_helpers(process_rows, limit=5)
     if not top:
         return None
@@ -209,39 +309,40 @@ def build_top_helpers_chart(
         hovers.append(f"{r.name} (PID {r.pid})<br>{metric_tag}: {mib:,.1f} MiB<br>CPU: {cpu_txt}")
 
     max_x = max(mem_vals) if mem_vals else 1.0
+    layout = get_plotly_base_layout(
+        height=240,
+        yaxis_title="",
+        xaxis_cfg={
+            "title": {"text": "Memory USS (MiB)" if use_uss else "Memory RSS (MiB)", "font": {"color": COLORS["muted"], "size": 12}},
+            "showgrid": True,
+            "gridcolor": CHART_COLORS["grid_h"],
+            "griddash": "dash",
+            "range": [0, max_x * 1.18],
+        },
+        yaxis_extra={
+            "showgrid": False,
+            "automargin": True,
+        },
+        margin={"l": 16, "r": 64, "t": 8, "b": 34},
+        showlegend=False,
+    )
+    layout["hovermode"] = "y"
+
     return go.Figure(
         data=[
             go.Bar(
                 x=mem_vals,
                 y=labels,
                 orientation="h",
-                marker_color="#6366F1",
+                marker={"color": CHART_COLORS["helpers_bar"]},
                 text=[f"{v:,.0f} MiB" for v in mem_vals],
                 textposition="outside",
+                textfont={"color": COLORS["text"], "size": 12},
                 hovertext=hovers,
                 hovertemplate="%{hovertext}<extra></extra>",
             )
         ],
-        layout={
-            "title": None,
-            "showlegend": False,
-            "height": 240,
-            "paper_bgcolor": DARK_PAPER_BG,
-            "plot_bgcolor": DARK_PLOT_BG,
-            "font": {"color": TEXT_COLOR, "size": 12},
-            "margin": {"l": 16, "r": 64, "t": 10, "b": 34},
-            "xaxis": {
-                "title": "Memory USS (MiB)" if use_uss else "Memory RSS (MiB)",
-                "gridcolor": GRID_COLOR,
-                "zeroline": False,
-                "range": [0, max_x * 1.18],
-                "tickfont": {"color": TEXT_COLOR, "size": 11},
-            },
-            "yaxis": {
-                "automargin": True,
-                "tickfont": {"color": TEXT_COLOR, "size": 11},
-            },
-        },
+        layout=layout,
         skip_invalid=True,
     )
 
@@ -269,42 +370,36 @@ def build_compare_bars_chart(
         unit = "MiB"
 
     max_y = max(vals_a + vals_b + [1.0])
+    layout = get_plotly_base_layout(
+        height=290,
+        yaxis_title=y_title,
+        yaxis_extra={"range": [0, max_y * 1.18]},
+        margin={"l": 54, "r": 16, "t": 28, "b": 34},
+        showlegend=True,
+        barmode="group",
+    )
+
     return go.Figure(
         data=[
             go.Bar(
                 name=label_a,
                 x=categories,
                 y=vals_a,
-                marker_color="#3B82F6",
+                marker={"color": COLORS["blue"]},
                 text=[f"{v:,.1f} {unit}" for v in vals_a],
                 textposition="outside",
+                textfont={"color": COLORS["text"], "size": 12},
             ),
             go.Bar(
                 name=label_b,
                 x=categories,
                 y=vals_b,
-                marker_color="#10B981",
+                marker={"color": COLORS["green"]},
                 text=[f"{v:,.1f} {unit}" for v in vals_b],
                 textposition="outside",
+                textfont={"color": COLORS["text"], "size": 12},
             ),
         ],
-        layout={
-            "barmode": "group",
-            "title": None,
-            "height": 290,
-            "paper_bgcolor": DARK_PAPER_BG,
-            "plot_bgcolor": DARK_PLOT_BG,
-            "font": {"color": TEXT_COLOR, "size": 12},
-            "margin": {"l": 52, "r": 18, "t": 32, "b": 38},
-            "legend": {"orientation": "h", "yanchor": "bottom", "y": 1.02, "xanchor": "left", "x": 0},
-            "xaxis": {"tickfont": {"color": TEXT_COLOR, "size": 12}},
-            "yaxis": {
-                "title": y_title,
-                "gridcolor": GRID_COLOR,
-                "zeroline": False,
-                "range": [0, max_y * 1.18],
-                "tickfont": {"color": TEXT_COLOR, "size": 11},
-            },
-        },
+        layout=layout,
         skip_invalid=True,
     )

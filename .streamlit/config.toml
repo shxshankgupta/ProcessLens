@@ -3,7 +3,7 @@ gatherUsageStats = false
 
 [theme]
 base = "dark"
-primaryColor = "#3B82F6"
-backgroundColor = "#0B0F17"
-secondaryBackgroundColor = "#111827"
-textColor = "#F3F4F6"
+primaryColor = "#4489e4"
+backgroundColor = "#191a20"
+secondaryBackgroundColor = "#1f2029"
+textColor = "#e6e8ee"
