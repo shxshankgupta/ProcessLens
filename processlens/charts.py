@@ -1,4 +1,4 @@
-"""Plotly chart builders for ProcessLens with explicit gap rendering and units."""
+"""Plotly chart builders for ProcessLens (dark theme, clean area & bar charts)."""
 
 from __future__ import annotations
 
@@ -7,225 +7,291 @@ from typing import Sequence
 
 import plotly.graph_objects as go
 
-from processlens.models import BYTES_PER_MIB, SessionRecord, TickSampleRecord
+from processlens.analytics import SessionStats
+from processlens.models import BYTES_PER_MIB, ProcessSampleRecord, SessionRecord, TickSampleRecord
+
+DARK_PAPER_BG = "rgba(0,0,0,0)"
+DARK_PLOT_BG = "#111827"
+GRID_COLOR = "rgba(148, 163, 184, 0.14)"
+TEXT_COLOR = "#D1D5DB"
 
 
-def _format_local_timestamp(iso_utc: str) -> str:
+def _parse_local_dt(iso_utc: str) -> datetime | None:
     try:
-        dt = datetime.fromisoformat(iso_utc)
-        return dt.astimezone().strftime("%H:%M:%S")
+        return datetime.fromisoformat(iso_utc).astimezone()
     except ValueError:
-        return iso_utc
+        return None
 
 
-def _split_series_with_gaps(
+def _select_max_6_ticks(xs: Sequence[datetime | float], labels: Sequence[str]) -> tuple[list[datetime | float], list[str]]:
+    """Return at most 6 evenly spaced (tickval, ticktext) pairs."""
+    n = len(xs)
+    if n == 0:
+        return [], []
+    if n <= 6:
+        return list(xs), list(labels)
+    indices = sorted({round(i * (n - 1) / 5) for i in range(6)})
+    return [xs[i] for i in indices], [labels[i] for i in indices]
+
+
+def _build_single_area_series(
     samples: Sequence[TickSampleRecord],
     value_fn,
-) -> tuple[list[str], list[float | None], list[str], list[tuple[str, str]]]:
-    """Build x/y series inserting None breaks when `gap_detected` is True."""
-    xs: list[str] = []
+    unit_label: str,
+) -> tuple[list[datetime | float], list[float | None], list[str], list[datetime | float], list[str]]:
+    xs: list[datetime | float] = []
     ys: list[float | None] = []
-    hover_texts: list[str] = []
-    gap_spans: list[tuple[str, str]] = []
+    hovers: list[str] = []
+    valid_xs: list[datetime | float] = []
+    valid_labels: list[str] = []
 
-    prev_ts: str | None = None
     for idx, s in enumerate(samples):
-        ts_label = _format_local_timestamp(s.recorded_at_utc)
-        # Keep x-axis labels unique even if two samples share the same second
-        x_val = f"{ts_label} (#{s.seq_no})"
-        if s.gap_detected and idx > 0 and prev_ts is not None:
-            xs.append(f"{ts_label} (#{s.seq_no}-gap)")
+        dt_obj = _parse_local_dt(s.recorded_at_utc)
+        x_pt: datetime | float = dt_obj if dt_obj is not None else s.elapsed_sec
+        time_txt = dt_obj.strftime("%H:%M:%S") if dt_obj is not None else f"{s.elapsed_sec:.0f}s"
+
+        if s.gap_detected and idx > 0:
+            xs.append(x_pt)
             ys.append(None)
-            hover_texts.append("Sampling gap (sleep, pause, or host delay)")
-            gap_spans.append((prev_ts, x_val))
+            hovers.append("Gap (sleep, pause, or delay)")
 
         val = value_fn(s)
-        xs.append(x_val)
+        xs.append(x_pt)
         ys.append(val)
-        dt_label = f"{s.dt_sec:.2f}s" if s.dt_sec is not None else "-"
-        hover_texts.append(
-            f"UTC: {s.recorded_at_utc}<br>"
-            f"Elapsed: {s.elapsed_sec:.1f}s (Δt={dt_label})<br>"
-            f"Processes: {s.process_count} (missing/err: {s.missing_process_count})"
-        )
-        prev_ts = x_val
+        val_txt = f"{val:,.1f} {unit_label}" if val is not None else "—"
+        hovers.append(f"{time_txt} · {val_txt}<br>Elapsed: {s.elapsed_sec:.1f}s")
 
-    return xs, ys, hover_texts, gap_spans
+        valid_xs.append(x_pt)
+        valid_labels.append(time_txt)
+
+    tick_vals, tick_texts = _select_max_6_ticks(valid_xs, valid_labels)
+    return xs, ys, hovers, tick_vals, tick_texts
 
 
-def build_cpu_chart(session: SessionRecord, samples: Sequence[TickSampleRecord]) -> go.Figure:
-    """Build live/recorded CPU (%) chart with timestamp x-axis, gap breaks, and monitor overhead."""
-    xs, ys, hovers, gap_spans = _split_series_with_gaps(
-        samples,
-        lambda s: round(s.combined_cpu_percent, 2) if s.combined_cpu_percent is not None else None,
-    )
-    _, mon_ys, _, _ = _split_series_with_gaps(
-        samples,
-        lambda s: round(s.monitor_cpu_percent, 2) if s.monitor_cpu_percent is not None else None,
-    )
-
-    scope_label = "Combined CPU (Root + Children)" if session.include_children else "Root Process CPU"
-    fig = go.Figure()
-    fig.add_trace(
-        go.Scatter(
-            x=xs,
-            y=ys,
-            mode="lines+markers",
-            name=scope_label,
-            line={"color": "#2563EB", "width": 2.2},
-            marker={"size": 4},
-            connectgaps=False,
-            text=hovers,
-            hovertemplate="%{text}<br><b>CPU: %{y:.2f}%</b><extra></extra>",
-        )
-    )
-    fig.add_trace(
-        go.Scatter(
-            x=xs,
-            y=mon_ys,
-            mode="lines",
-            name="ProcessLens Monitor CPU",
-            line={"color": "#94A3B8", "width": 1.4, "dash": "dot"},
-            connectgaps=False,
-            hovertemplate="Monitor CPU: %{y:.2f}%<extra></extra>",
-        )
-    )
-
-    for start_x, end_x in gap_spans:
-        fig.add_vrect(
-            x0=start_x,
-            x1=end_x,
-            fillcolor="rgba(245, 158, 11, 0.16)",
-            line_width=0,
-            annotation_text="Gap",
-            annotation_position="top left",
-        )
+def _apply_clean_dark_layout(
+    fig: go.Figure,
+    *,
+    height: int,
+    yaxis_title: str,
+    tick_vals: list[datetime | float] | None = None,
+    tick_texts: list[str] | None = None,
+) -> go.Figure:
+    xaxis_cfg: dict[str, object] = {
+        "showgrid": False,
+        "tickfont": {"color": TEXT_COLOR, "size": 11},
+        "zeroline": False,
+    }
+    if tick_vals:
+        xaxis_cfg["tickmode"] = "array"
+        xaxis_cfg["tickvals"] = tick_vals
+        xaxis_cfg["ticktext"] = tick_texts
 
     fig.update_layout(
-        title=f"CPU Usage (% of 1 logical CPU; host max {session.logical_cpu_count * 100}%)",
-        xaxis_title="Timestamp (Local Time, #Sample)",
-        yaxis_title="CPU (%)",
-        height=330,
-        margin={"l": 45, "r": 20, "t": 45, "b": 45},
-        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "xanchor": "right", "x": 1},
-        hovermode="x unified",
+        title=None,
+        showlegend=False,
+        height=height,
+        paper_bgcolor=DARK_PAPER_BG,
+        plot_bgcolor=DARK_PLOT_BG,
+        font={"color": TEXT_COLOR, "size": 12},
+        margin={"l": 52, "r": 18, "t": 12, "b": 38},
+        xaxis=xaxis_cfg,
+        yaxis={
+            "title": yaxis_title,
+            "gridcolor": GRID_COLOR,
+            "zeroline": False,
+            "rangemode": "tozero",
+            "tickfont": {"color": TEXT_COLOR, "size": 11},
+        },
+        hovermode="x",
     )
-    fig.update_yaxes(rangemode="tozero")
     return fig
 
 
+def build_cpu_chart(session: SessionRecord, samples: Sequence[TickSampleRecord]) -> go.Figure:
+    """Full-width 300px CPU area chart: one line, no ProcessLens line, no legend, <= 6 time labels."""
+    del session  # Kept in signature for compatibility
+    xs, ys, hovers, tick_vals, tick_texts = _build_single_area_series(
+        samples,
+        lambda s: round(s.combined_cpu_percent, 2) if s.combined_cpu_percent is not None else None,
+        "%",
+    )
+    fig = go.Figure(
+        go.Scatter(
+            x=xs,
+            y=ys,
+            mode="lines",
+            fill="tozeroy",
+            fillcolor="rgba(59, 130, 246, 0.22)",
+            line={"color": "#3B82F6", "width": 2.2},
+            connectgaps=False,
+            text=hovers,
+            hovertemplate="%{text}<extra></extra>",
+        )
+    )
+    return _apply_clean_dark_layout(
+        fig,
+        height=300,
+        yaxis_title="CPU (%)",
+        tick_vals=tick_vals,
+        tick_texts=tick_texts,
+    )
+
+
 def build_memory_chart(session: SessionRecord, samples: Sequence[TickSampleRecord]) -> go.Figure:
-    """Build resident memory (RSS in MiB) chart with timestamp x-axis and gap breaks."""
-    xs, ys, hovers, gap_spans = _split_series_with_gaps(
+    """Full-width 300px memory area chart: one line, no ProcessLens line, no legend, <= 6 time labels."""
+    del session
+    xs, ys, hovers, tick_vals, tick_texts = _build_single_area_series(
         samples,
         lambda s: round(s.combined_rss_bytes / BYTES_PER_MIB, 2)
         if s.combined_rss_bytes is not None
         else None,
+        "MiB",
     )
-    _, mon_ys, _, _ = _split_series_with_gaps(
-        samples,
-        lambda s: round(s.monitor_rss_bytes / BYTES_PER_MIB, 2)
-        if s.monitor_rss_bytes is not None
-        else None,
-    )
-
-    scope_label = (
-        "Combined RSS (Root + Children; may double-count shared pages)"
-        if session.include_children
-        else "Root Process RSS"
-    )
-    fig = go.Figure()
-    fig.add_trace(
+    fig = go.Figure(
         go.Scatter(
             x=xs,
             y=ys,
-            mode="lines+markers",
-            name=scope_label,
-            line={"color": "#059669", "width": 2.2},
-            marker={"size": 4},
+            mode="lines",
+            fill="tozeroy",
+            fillcolor="rgba(16, 185, 129, 0.22)",
+            line={"color": "#10B981", "width": 2.2},
             connectgaps=False,
             text=hovers,
-            hovertemplate="%{text}<br><b>RSS: %{y:.2f} MiB</b><extra></extra>",
+            hovertemplate="%{text}<extra></extra>",
         )
     )
-    fig.add_trace(
-        go.Scatter(
-            x=xs,
-            y=mon_ys,
-            mode="lines",
-            name="ProcessLens Monitor RSS",
-            line={"color": "#94A3B8", "width": 1.4, "dash": "dot"},
-            connectgaps=False,
-            hovertemplate="Monitor RSS: %{y:.2f} MiB<extra></extra>",
-        )
+    return _apply_clean_dark_layout(
+        fig,
+        height=300,
+        yaxis_title="Memory (MiB)",
+        tick_vals=tick_vals,
+        tick_texts=tick_texts,
     )
 
-    for start_x, end_x in gap_spans:
-        fig.add_vrect(
-            x0=start_x,
-            x1=end_x,
-            fillcolor="rgba(245, 158, 11, 0.16)",
-            line_width=0,
-            annotation_text="Gap",
-            annotation_position="top left",
-        )
 
+def get_top_helpers(process_rows: Sequence[ProcessSampleRecord], limit: int = 5) -> list[ProcessSampleRecord]:
+    """Return top `limit` helper/child processes by RSS MiB (falling back to all rows if no children)."""
+    helpers = [r for r in process_rows if r.role == "child" and r.rss_bytes is not None]
+    if not helpers:
+        helpers = [r for r in process_rows if r.rss_bytes is not None]
+    helpers.sort(key=lambda r: (r.rss_bytes or 0, r.cpu_percent or 0.0), reverse=True)
+    return helpers[:limit]
+
+
+def build_top_helpers_chart(process_rows: Sequence[ProcessSampleRecord]) -> go.Figure | None:
+    """Horizontal bar chart of top 5 helpers by memory (MiB) with no legend."""
+    top = get_top_helpers(process_rows, limit=5)
+    if not top:
+        return None
+
+    # Reverse so largest bar is at top
+    ordered = list(reversed(top))
+    labels: list[str] = []
+    rss_vals: list[float] = []
+    hovers: list[str] = []
+    for r in ordered:
+        short_name = r.name if len(r.name) <= 28 else f"{r.name[:25]}..."
+        labels.append(f"{short_name} ({r.pid})")
+        mib = round((r.rss_bytes or 0) / BYTES_PER_MIB, 1)
+        rss_vals.append(mib)
+        cpu_txt = f"{r.cpu_percent:.1f}%" if r.cpu_percent is not None else "priming"
+        hovers.append(f"{r.name} (PID {r.pid})<br>Memory: {mib:,.1f} MiB<br>CPU: {cpu_txt}")
+
+    fig = go.Figure(
+        go.Bar(
+            x=rss_vals,
+            y=labels,
+            orientation="h",
+            marker_color="#6366F1",
+            text=[f"{v:,.0f} MiB" for v in rss_vals],
+            textposition="outside",
+            hovertext=hovers,
+            hovertemplate="%{hovertext}<extra></extra>",
+        )
+    )
+    max_x = max(rss_vals) if rss_vals else 1.0
     fig.update_layout(
-        title="Resident Memory (RSS in MiB)",
-        xaxis_title="Timestamp (Local Time, #Sample)",
-        yaxis_title="RSS (MiB)",
-        height=330,
-        margin={"l": 45, "r": 20, "t": 45, "b": 45},
-        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "xanchor": "right", "x": 1},
-        hovermode="x unified",
+        title=None,
+        showlegend=False,
+        height=240,
+        paper_bgcolor=DARK_PAPER_BG,
+        plot_bgcolor=DARK_PLOT_BG,
+        font={"color": TEXT_COLOR, "size": 12},
+        margin={"l": 16, "r": 64, "t": 10, "b": 34},
+        xaxis={
+            "title": "Memory (MiB)",
+            "gridcolor": GRID_COLOR,
+            "zeroline": False,
+            "range": [0, max_x * 1.18],
+            "tickfont": {"color": TEXT_COLOR, "size": 11},
+        },
+        yaxis={
+            "automargin": True,
+            "tickfont": {"color": TEXT_COLOR, "size": 11},
+        },
     )
-    fig.update_yaxes(rangemode="tozero")
     return fig
 
 
-def build_comparison_overlay_chart(
-    sessions_with_samples: Sequence[tuple[SessionRecord, Sequence[TickSampleRecord]]],
+def build_compare_bars_chart(
+    run_a: SessionStats,
+    run_b: SessionStats,
     metric: str = "cpu",
 ) -> go.Figure:
-    """Overlay CPU or RSS trajectories by elapsed seconds across compared sessions."""
-    fig = go.Figure()
-    for session, samples in sessions_with_samples:
-        xs: list[float] = []
-        ys: list[float | None] = []
-        for idx, s in enumerate(samples):
-            if s.gap_detected and idx > 0:
-                xs.append(s.elapsed_sec)
-                ys.append(None)
-            xs.append(round(s.elapsed_sec, 2))
-            if metric == "cpu":
-                ys.append(round(s.combined_cpu_percent, 2) if s.combined_cpu_percent is not None else None)
-            else:
-                ys.append(
-                    round(s.combined_rss_bytes / BYTES_PER_MIB, 2)
-                    if s.combined_rss_bytes is not None
-                    else None
-                )
+    """Side-by-side grouped bar chart comparing Run A and Run B (CPU or Memory avg/peak)."""
+    label_a = f"Run A: {run_a.session.process_name} ({run_a.session.id})"
+    label_b = f"Run B: {run_b.session.process_name} ({run_b.session.id})"
 
-        tag = "[DEMO] " if session.is_demo and not session.process_name.startswith("[DEMO]") else ""
-        label = f"{tag}{session.process_name} ({session.id}, {session.interval_sec}s)"
-        fig.add_trace(
-            go.Scatter(
-                x=xs,
-                y=ys,
-                mode="lines",
-                name=label,
-                connectgaps=False,
-            )
-        )
+    if metric == "cpu":
+        categories = ["CPU Average", "CPU Peak"]
+        vals_a = [round(run_a.cpu.average or 0.0, 2), round(run_a.cpu.peak or 0.0, 2)]
+        vals_b = [round(run_b.cpu.average or 0.0, 2), round(run_b.cpu.peak or 0.0, 2)]
+        y_title = "CPU (%)"
+        unit = "%"
+    else:
+        categories = ["Memory Average", "Memory Peak"]
+        vals_a = [round(run_a.rss_mib.average or 0.0, 1), round(run_a.rss_mib.peak or 0.0, 1)]
+        vals_b = [round(run_b.rss_mib.average or 0.0, 1), round(run_b.rss_mib.peak or 0.0, 1)]
+        y_title = "Memory (MiB)"
+        unit = "MiB"
 
-    is_cpu = metric == "cpu"
-    fig.update_layout(
-        title="CPU (%) Comparison by Elapsed Time" if is_cpu else "Resident Memory (RSS MiB) Comparison by Elapsed Time",
-        xaxis_title="Elapsed Time (s, monotonic)",
-        yaxis_title="CPU (% of 1 logical CPU)" if is_cpu else "RSS (MiB)",
-        height=320,
-        margin={"l": 45, "r": 20, "t": 45, "b": 45},
-        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "xanchor": "right", "x": 1},
+    fig = go.Figure(
+        data=[
+            go.Bar(
+                name=label_a,
+                x=categories,
+                y=vals_a,
+                marker_color="#3B82F6",
+                text=[f"{v:,.1f} {unit}" for v in vals_a],
+                textposition="outside",
+            ),
+            go.Bar(
+                name=label_b,
+                x=categories,
+                y=vals_b,
+                marker_color="#10B981",
+                text=[f"{v:,.1f} {unit}" for v in vals_b],
+                textposition="outside",
+            ),
+        ]
     )
-    fig.update_yaxes(rangemode="tozero")
+    max_y = max(vals_a + vals_b + [1.0])
+    fig.update_layout(
+        barmode="group",
+        title=None,
+        height=290,
+        paper_bgcolor=DARK_PAPER_BG,
+        plot_bgcolor=DARK_PLOT_BG,
+        font={"color": TEXT_COLOR, "size": 12},
+        margin={"l": 52, "r": 18, "t": 32, "b": 38},
+        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "xanchor": "left", "x": 0},
+        xaxis={"tickfont": {"color": TEXT_COLOR, "size": 12}},
+        yaxis={
+            "title": y_title,
+            "gridcolor": GRID_COLOR,
+            "zeroline": False,
+            "range": [0, max_y * 1.18],
+            "tickfont": {"color": TEXT_COLOR, "size": 11},
+        },
+    )
     return fig

@@ -79,7 +79,9 @@ class Database:
                             start_monotonic_sec REAL NOT NULL,
                             logical_cpu_count INTEGER NOT NULL,
                             is_demo INTEGER NOT NULL DEFAULT 0,
-                            notes TEXT NOT NULL DEFAULT ''
+                            notes TEXT NOT NULL DEFAULT '',
+                            group_type TEXT NOT NULL DEFAULT 'pid',
+                            bundle_path TEXT NOT NULL DEFAULT ''
                         );
 
                         CREATE UNIQUE INDEX IF NOT EXISTS idx_single_active_session
@@ -131,8 +133,24 @@ class Database:
                         ON process_samples (session_id);
                         """
                     )
+                    self._migrate_sessions_columns()
             except sqlite3.Error as exc:
                 raise DatabaseError(f"Failed to initialize SQLite schema: {exc}") from exc
+
+    def _migrate_sessions_columns(self) -> None:
+        """Add new session metadata columns safely so existing saved DBs keep working."""
+        existing_cols = {
+            str(r["name"])
+            for r in self._conn.execute("PRAGMA table_info(sessions);").fetchall()
+        }
+        if "group_type" not in existing_cols:
+            self._conn.execute(
+                "ALTER TABLE sessions ADD COLUMN group_type TEXT NOT NULL DEFAULT 'pid';"
+            )
+        if "bundle_path" not in existing_cols:
+            self._conn.execute(
+                "ALTER TABLE sessions ADD COLUMN bundle_path TEXT NOT NULL DEFAULT '';"
+            )
 
     def close(self) -> None:
         with self._lock:
@@ -143,6 +161,7 @@ class Database:
 
     @staticmethod
     def _row_to_session(row: sqlite3.Row) -> SessionRecord:
+        keys = row.keys()
         return SessionRecord(
             id=row["id"],
             process_name=row["process_name"],
@@ -159,6 +178,8 @@ class Database:
             logical_cpu_count=int(row["logical_cpu_count"]),
             is_demo=bool(row["is_demo"]),
             notes=row["notes"] or "",
+            group_type=row["group_type"] if "group_type" in keys and row["group_type"] else "pid",
+            bundle_path=row["bundle_path"] if "bundle_path" in keys and row["bundle_path"] else "",
         )
 
     def mark_active_sessions_incomplete(self, ended_at_utc: str | None = None) -> int:
@@ -210,8 +231,8 @@ class Database:
                             id, process_name, target_pid, target_create_time, cmdline,
                             include_children, interval_sec, status, end_reason,
                             started_at_utc, ended_at_utc, start_monotonic_sec,
-                            logical_cpu_count, is_demo, notes
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            logical_cpu_count, is_demo, notes, group_type, bundle_path
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             session.id,
@@ -229,6 +250,8 @@ class Database:
                             session.logical_cpu_count,
                             int(session.is_demo),
                             session.notes,
+                            session.group_type,
+                            session.bundle_path,
                         ),
                     )
                 return session

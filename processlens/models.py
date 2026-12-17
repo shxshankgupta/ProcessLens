@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 SessionStatus = Literal["running", "paused", "completed", "incomplete", "exited"]
+GroupType = Literal["pid", "app_bundle", "webkit_group"]
 
 ACTIVE_STATUSES: tuple[str, ...] = ("running", "paused")
 TERMINAL_STATUSES: tuple[str, ...] = ("completed", "incomplete", "exited")
@@ -97,6 +98,24 @@ class ProcessInfo:
     cmdline: str = ""
     status: str = ""
     ppid: int | None = None
+    exe: str = ""
+
+
+@dataclass(frozen=True)
+class RunningApp:
+    """Grouped macOS application (or WebKit/process group) shown on the Home table."""
+
+    key: str
+    display_name: str
+    group_type: GroupType
+    bundle_path: str
+    primary_pid: int
+    primary_create_time: float
+    cmdline: str
+    process_count: int
+    total_rss_bytes: int
+    total_cpu_percent: float
+    ownership_note: str = ""
 
 
 @dataclass(frozen=True)
@@ -127,6 +146,8 @@ class SessionConfig:
     include_children: bool = True
     interval_sec: float = DEFAULT_INTERVAL_SEC
     notes: str = ""
+    group_type: GroupType = "pid"
+    bundle_path: str = ""
 
     def validate(self) -> None:
         if self.target_pid <= 0:
@@ -135,6 +156,8 @@ class SessionConfig:
             raise ValueError("Target process creation time must be positive.")
         if not self.process_name.strip():
             raise ValueError("Target process name cannot be empty.")
+        if self.group_type == "app_bundle" and not self.bundle_path.strip():
+            raise ValueError("Bundle path is required when recording an .app bundle.")
         if not (MIN_INTERVAL_SEC <= self.interval_sec <= MAX_INTERVAL_SEC):
             raise ValueError(
                 f"Sampling interval must be between {MIN_INTERVAL_SEC}s and {MAX_INTERVAL_SEC}s."
@@ -197,3 +220,5 @@ class SessionRecord:
     logical_cpu_count: int
     is_demo: bool = False
     notes: str = ""
+    group_type: GroupType = "pid"
+    bundle_path: str = ""

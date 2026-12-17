@@ -345,6 +345,67 @@ def compare_sessions(
         warnings=warnings,
         disclaimer=(
             "Descriptive comparison only: observed CPU or memory differences do not prove "
-            "that a process caused system slowness from correlation alone."
+            "that an app caused system slowness from correlation alone."
         ),
     )
+
+
+def format_duration_human(seconds: float) -> str:
+    """Format elapsed seconds as a concise human-readable duration."""
+    total = max(0, int(round(seconds)))
+    hours, rem = divmod(total, 3600)
+    mins, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}h {mins:02d}m {secs:02d}s"
+    if mins > 0:
+        return f"{mins}m {secs:02d}s"
+    return f"{secs}s"
+
+
+def build_plain_english_result(stats: SessionStats) -> str:
+    """Return one plain-English summary line containing average and peak CPU & memory."""
+    name = stats.session.process_name
+    if stats.cpu.average is None or stats.rss_mib.average is None:
+        return f"Waiting for the first complete sample from {name} (initial priming reading is not saved)."
+
+    duration_txt = format_duration_human(stats.duration_sec)
+    line = (
+        f"{name} averaged {stats.cpu.average:.1f}% CPU (peak {stats.cpu.peak:.1f}%) "
+        f"and {stats.rss_mib.average:,.0f} MiB memory (peak {stats.rss_mib.peak:,.0f} MiB) "
+        f"over {duration_txt}."
+    )
+    if stats.memory_growth.flagged:
+        line += " Possible memory growth detected."
+    return line
+
+
+def compute_pair_comparison(
+    run_a: SessionStats,
+    run_b: SessionStats,
+) -> list[dict[str, object]]:
+    """Compute side-by-side metrics and percent differences ((B - A) / A * 100) for two runs."""
+
+    def _pct_diff(a_val: float | None, b_val: float | None) -> float | None:
+        if a_val is None or b_val is None or a_val == 0.0:
+            return None
+        return ((b_val - a_val) / a_val) * 100.0
+
+    rows_spec = [
+        ("CPU Average (%)", run_a.cpu.average, run_b.cpu.average),
+        ("CPU Peak (%)", run_a.cpu.peak, run_b.cpu.peak),
+        ("Memory Average (MiB)", run_a.rss_mib.average, run_b.rss_mib.average),
+        ("Memory Peak (MiB)", run_a.rss_mib.peak, run_b.rss_mib.peak),
+        ("Duration (s)", run_a.duration_sec, run_b.duration_sec),
+    ]
+    result: list[dict[str, object]] = []
+    for label, val_a, val_b in rows_spec:
+        pct = _pct_diff(val_a, val_b)
+        result.append(
+            {
+                "metric": label,
+                "run_a": round(val_a, 2) if val_a is not None else None,
+                "run_b": round(val_b, 2) if val_b is not None else None,
+                "pct_diff": round(pct, 1) if pct is not None else None,
+            }
+        )
+    return result

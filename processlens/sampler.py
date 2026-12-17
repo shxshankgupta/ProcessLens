@@ -8,8 +8,9 @@ from typing import Any, Callable
 
 import psutil
 
+from processlens.apps import resolve_group_processes
 from processlens.db import utc_now_iso
-from processlens.models import ProcessInfo, ProcessSampleRecord, TickSampleRecord
+from processlens.models import GroupType, ProcessInfo, ProcessSampleRecord, TickSampleRecord
 
 CREATE_TIME_TOLERANCE_SEC = 0.05
 
@@ -93,6 +94,9 @@ class SessionSampler:
         clock: Callable[[], float] = time.monotonic,
         utc_clock: Callable[[], str] = utc_now_iso,
         monitor_pid: int | None = None,
+        group_type: GroupType = "pid",
+        bundle_path: str = "",
+        group_resolver: Callable[[str, str, bool], list[Any]] | None = None,
     ) -> None:
         self.target_pid = target_pid
         self.target_create_time = target_create_time
@@ -101,6 +105,11 @@ class SessionSampler:
         self._clock = clock
         self._utc_clock = utc_clock
         self._monitor_pid = monitor_pid if monitor_pid is not None else os.getpid()
+        self.group_type: GroupType = group_type
+        self.bundle_path = bundle_path
+        self._group_resolver = group_resolver or (
+            lambda gt, bp, inc: resolve_group_processes(gt, bp, include_children=inc)
+        )
 
         self._proc_cache: dict[tuple[int, float], Any] = {}
         self._primed_keys: set[tuple[int, float]] = set()
@@ -140,8 +149,29 @@ class SessionSampler:
     def prime(self, preserve_last_monotonic: bool = False) -> bool:
         """Prime CPU baselines without saving an empty 0.0% sample.
 
-        Returns False if the target process no longer exists or its identity changed.
+        Returns False if the target process / app group no longer exists.
         """
+        if self.group_type in ("app_bundle", "webkit_group"):
+            members = self._group_resolver(
+                self.group_type, self.bundle_path, self.include_children
+            )
+            if not members:
+                return False
+            for proc in members:
+                try:
+                    p_pid = int(proc.pid)
+                    p_ct = float(proc.create_time())
+                    p_key = (p_pid, p_ct)
+                    cached = self._proc_cache.setdefault(p_key, proc)
+                    cached.cpu_percent(interval=None)
+                    self._primed_keys.add(p_key)
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+                    continue
+            self._prime_monitor()
+            if not preserve_last_monotonic or self.last_sample_monotonic is None:
+                self.last_sample_monotonic = self._clock()
+            return True
+
         root = self._get_or_verify_root()
         if root is None:
             return False
@@ -403,8 +433,11 @@ class SessionSampler:
         """Collect one sampling tick.
 
         Returns `(tick_record, target_alive)`.
-        If the target process has exited (or its PID was recycled), returns `(None, False)`.
+        If the target process (or all processes in the app group) exited, returns `(None, False)`.
         """
+        if self.group_type in ("app_bundle", "webkit_group"):
+            return self._sample_group_tick(session_id, seq_no, start_monotonic_sec, interval_sec)
+
         root = self._get_or_verify_root()
         if root is None:
             return None, False
@@ -468,15 +501,112 @@ class SessionSampler:
             self._proc_cache.pop(k, None)
             self._primed_keys.discard(k)
 
+        return self._build_tick_record(
+            session_id=session_id,
+            seq_no=seq_no,
+            recorded_utc=recorded_utc,
+            now_mono=now_mono,
+            elapsed_sec=elapsed_sec,
+            dt_sec=dt_sec,
+            gap_detected=gap_detected,
+            process_rows=process_rows,
+            missing_count=missing_count,
+            errors=errors,
+        ), True
+
+    def _sample_group_tick(
+        self,
+        session_id: str,
+        seq_no: int,
+        start_monotonic_sec: float,
+        interval_sec: float,
+    ) -> tuple[TickSampleRecord | None, bool]:
+        """Collect one tick across all processes belonging to an `.app` bundle or WebKit group."""
+        members = self._group_resolver(self.group_type, self.bundle_path, self.include_children)
+        if not members:
+            return None, False
+
+        now_mono = self._clock()
+        recorded_utc = self._utc_clock()
+        elapsed_sec = max(0.0, now_mono - start_monotonic_sec)
+        dt_sec = (
+            max(0.0, now_mono - self.last_sample_monotonic)
+            if self.last_sample_monotonic is not None
+            else None
+        )
+        gap_threshold = max(interval_sec * 1.5, interval_sec + 0.75)
+        gap_detected = dt_sec is not None and dt_sec > gap_threshold
+        self.last_sample_monotonic = now_mono
+
+        process_rows: list[ProcessSampleRecord] = []
+        active_keys: set[tuple[int, float]] = set()
+        missing_count = 0
+        errors: list[str] = []
+
+        for proc in members:
+            try:
+                p_pid = int(proc.pid)
+                p_ct = float(proc.create_time())
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+                continue
+            p_key = (p_pid, p_ct)
+            if p_key in active_keys:
+                continue
+            active_keys.add(p_key)
+            cached = self._proc_cache.setdefault(p_key, proc)
+            role = "root" if (p_pid == self.target_pid and abs(p_ct - self.target_create_time) <= CREATE_TIME_TOLERANCE_SEC) else "child"
+            row, is_missing = self._sample_single_process(cached, p_key, role=role)
+            if row.status in ("exited", "zombie"):
+                continue
+            process_rows.append(row)
+            if is_missing:
+                missing_count += 1
+            if row.error_message and row.status not in ("ok", "priming"):
+                errors.append(f"{role}({p_pid}): {row.error_message}")
+
+        stale_keys = [k for k in self._proc_cache if k not in active_keys]
+        for k in stale_keys:
+            self._proc_cache.pop(k, None)
+            self._primed_keys.discard(k)
+
+        if not process_rows:
+            return None, False
+
+        return self._build_tick_record(
+            session_id=session_id,
+            seq_no=seq_no,
+            recorded_utc=recorded_utc,
+            now_mono=now_mono,
+            elapsed_sec=elapsed_sec,
+            dt_sec=dt_sec,
+            gap_detected=gap_detected,
+            process_rows=process_rows,
+            missing_count=missing_count,
+            errors=errors,
+        ), True
+
+    def _build_tick_record(
+        self,
+        *,
+        session_id: str,
+        seq_no: int,
+        recorded_utc: str,
+        now_mono: float,
+        elapsed_sec: float,
+        dt_sec: float | None,
+        gap_detected: bool,
+        process_rows: list[ProcessSampleRecord],
+        missing_count: int,
+        errors: list[str],
+    ) -> TickSampleRecord:
         cpu_values = [r.cpu_percent for r in process_rows if r.cpu_percent is not None]
         rss_values = [r.rss_bytes for r in process_rows if r.rss_bytes is not None]
 
         combined_cpu = sum(cpu_values) if cpu_values else None
         combined_rss = sum(rss_values) if rss_values else None
-
         monitor_cpu, monitor_rss = self._sample_monitor_self()
 
-        tick = TickSampleRecord(
+        return TickSampleRecord(
             session_id=session_id,
             seq_no=seq_no,
             recorded_at_utc=recorded_utc,
@@ -493,4 +623,3 @@ class SessionSampler:
             error_message="; ".join(errors) if errors else None,
             process_rows=process_rows,
         )
-        return tick, True

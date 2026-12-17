@@ -86,6 +86,8 @@ class BackgroundCollector:
             include_children=config.include_children,
             clock=self._clock,
             utc_clock=self._utc_clock,
+            group_type=config.group_type,
+            bundle_path=config.bundle_path,
         )
 
     def start_session(self, config: SessionConfig) -> SessionRecord:
@@ -120,6 +122,8 @@ class BackgroundCollector:
                 logical_cpu_count=self._cpu_count_fn(),
                 is_demo=False,
                 notes=config.notes.strip(),
+                group_type=config.group_type,
+                bundle_path=config.bundle_path,
             )
             self.db.create_session(session)
             self._active_session = session

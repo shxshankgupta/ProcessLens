@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import time
 
+from processlens.analytics import compute_session_stats
 from processlens.charts import (
-    build_comparison_overlay_chart,
+    build_compare_bars_chart,
     build_cpu_chart,
     build_memory_chart,
+    build_top_helpers_chart,
 )
 from processlens.collector import BackgroundCollector
 from processlens.db import Database
@@ -66,21 +68,36 @@ def test_real_background_thread_collects_samples_and_stops_cleanly(tmp_db: Datab
         collector.shutdown(timeout_sec=2.0)
 
 
-def test_plotly_charts_render_gaps_and_overlays(tmp_db: Database) -> None:
+def test_plotly_charts_follow_step1_spec(tmp_db: Database) -> None:
     demos = create_demo_sessions(tmp_db)
-    s0 = demos[0]
-    s1 = demos[1]
-    samples0 = tmp_db.get_session_samples(s0.id)
-    samples1 = tmp_db.get_session_samples(s1.id)
+    s0, s1 = demos[0], demos[1]
+    samples0 = tmp_db.get_session_samples(s0.id, include_process_rows=True)
+    samples1 = tmp_db.get_session_samples(s1.id, include_process_rows=True)
 
     cpu_fig = build_cpu_chart(s0, samples0)
     mem_fig = build_memory_chart(s0, samples0)
-    cmp_cpu = build_comparison_overlay_chart([(s0, samples0), (s1, samples1)], metric="cpu")
-    cmp_mem = build_comparison_overlay_chart([(s0, samples0), (s1, samples1)], metric="rss")
+    helpers_fig = build_top_helpers_chart(samples0[-1].process_rows)
 
-    assert len(cpu_fig.data) == 2
-    assert None in cpu_fig.data[0].y  # gap break inserted
-    assert len(mem_fig.data) == 2
+    assert len(cpu_fig.data) == 1
+    assert len(mem_fig.data) == 1
+    assert cpu_fig.layout.height == 300
+    assert mem_fig.layout.height == 300
+    assert cpu_fig.layout.showlegend is False
+    assert mem_fig.layout.showlegend is False
+    assert cpu_fig.layout.title.text is None
+    assert mem_fig.layout.title.text is None
+    assert len(cpu_fig.layout.xaxis.tickvals) <= 6
+    assert len(mem_fig.layout.xaxis.tickvals) <= 6
+    assert None in cpu_fig.data[0].y
     assert None in mem_fig.data[0].y
+
+    assert helpers_fig is not None
+    assert helpers_fig.layout.showlegend is False
+    assert len(helpers_fig.data[0].y) <= 5
+
+    st0 = compute_session_stats(s0, samples0)
+    st1 = compute_session_stats(s1, samples1)
+    cmp_cpu = build_compare_bars_chart(st0, st1, metric="cpu")
+    cmp_mem = build_compare_bars_chart(st0, st1, metric="mem")
     assert len(cmp_cpu.data) == 2
     assert len(cmp_mem.data) == 2
