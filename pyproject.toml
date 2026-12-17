@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "processlens"
+version = "0.1.0"
+description = "ProcessLens: Local macOS process CPU and resident memory monitoring dashboard"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "psutil>=7.0,<8.0",
+    "streamlit>=1.35,<2.0",
+    "plotly>=7.0,<8.0",
+    "pandas>=3.0,<4.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["processlens*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
