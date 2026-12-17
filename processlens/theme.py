@@ -15,11 +15,11 @@ COLORS = {
     "border": "#2c2d38",
     "text": "#e6e8ee",
     "muted": "#8b90a0",
-    "blue": "#4489e4",      # CPU & primary actions
-    "green": "#67c887",     # Memory
-    "purple": "#6a5fac",    # Helpers
-    "yellow": "#f5d06f",    # Warnings
-    "red": "#e2574c",       # Stop & errors
+    "blue": "#4489e4",  # CPU & primary actions
+    "green": "#67c887",  # Memory
+    "purple": "#6a5fac",  # Helpers
+    "yellow": "#f5d06f",  # Warnings
+    "red": "#e2574c",  # Stop & errors
 }
 
 # Gradients & subtle surfaces derived from palette
@@ -37,7 +37,9 @@ CHART_COLORS = {
 }
 
 # Typography & 8px spacing scale
-FONT_FAMILY = '"Barlow", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif'
+FONT_FAMILY = (
+    '"Barlow", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif'
+)
 
 TYPOGRAPHY = {
     "page_title_px": 28,
@@ -373,7 +375,10 @@ def get_plotly_base_layout(
     c = COLORS
     t = TYPOGRAPHY
     yaxis_cfg: dict[str, object] = {
-        "title": {"text": yaxis_title, "font": {"color": c["muted"], "size": t["label_px"]}},
+        "title": {
+            "text": yaxis_title,
+            "font": {"color": c["muted"], "size": t["label_px"]},
+        },
         "gridcolor": CHART_COLORS["grid_h"],
         "griddash": "dash",
         "gridwidth": 1,
@@ -407,7 +412,11 @@ def get_plotly_base_layout(
         "hoverlabel": {
             "bgcolor": CHART_COLORS["hover_bg"],
             "bordercolor": CHART_COLORS["hover_border"],
-            "font": {"family": FONT_FAMILY, "color": c["text"], "size": t["body_px"] - 1},
+            "font": {
+                "family": FONT_FAMILY,
+                "color": c["text"],
+                "size": t["body_px"] - 1,
+            },
         },
     }
     if barmode is not None:
