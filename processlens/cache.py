@@ -18,6 +18,7 @@ class _SessionStateEntry:
     stats_key: tuple[int, float, float, float] | None = None
     stats: SessionStats | None = None
     charts_seq_no: int = -1
+    charts_theme: str = "dark"
     cpu_fig: Any = None
     mem_fig: Any = None
     helpers_fig: Any = None
@@ -81,11 +82,13 @@ class IncrementalSessionStore:
         build_cpu_fn: Any,
         build_mem_fn: Any,
         build_helpers_fn: Any,
+        theme_mode: str = "dark",
     ) -> tuple[Any, Any, Any]:
         entry = self._entries.setdefault(session.id, _SessionStateEntry())
         last_seq = ticks[-1].seq_no if ticks else 0
         if (
             entry.charts_seq_no == last_seq
+            and entry.charts_theme == theme_mode
             and entry.cpu_fig is not None
             and entry.mem_fig is not None
         ):
@@ -95,6 +98,7 @@ class IncrementalSessionStore:
         mem_fig = build_mem_fn(session, ticks, memory_metric=memory_metric)
         helpers_fig = build_helpers_fn(latest_process_rows, memory_metric=memory_metric)
         entry.charts_seq_no = last_seq
+        entry.charts_theme = theme_mode
         entry.cpu_fig = cpu_fig
         entry.mem_fig = mem_fig
         entry.helpers_fig = helpers_fig

@@ -47,7 +47,14 @@ from processlens.models import (
     SessionConfig,
     SessionRecord,
 )
-from processlens.theme import SPACING, build_streamlit_css
+from processlens.theme import SPACING, build_nav_active_css, build_streamlit_css
+
+NAV_ITEMS: tuple[tuple[str, str, str], ...] = (
+    ("monitor", "Monitor", "Record an app’s CPU & memory"),
+    ("compare", "Compare", "See what changed between runs"),
+    ("saved", "Saved Runs", "Review and export recordings"),
+    ("advanced", "Advanced", "Tune monitoring and load demos"),
+)
 
 DEFAULT_DB_PATH = Path(os.environ.get("PROCESSLENS_DB_PATH", "data/processlens.db"))
 
@@ -64,16 +71,36 @@ def get_collector() -> BackgroundCollector:
     return BackgroundCollector(db=get_database())
 
 
-def _render_card(label: str, value: str, sub: str = "") -> None:
+def _render_card(label: str, value: str, sub: str = "", pill_class: str = "") -> None:
     sub_html = f'<div class="pl-card-sub">{html.escape(sub)}</div>' if sub else ""
+    label_cls = f"pl-pill {pill_class}" if pill_class else "pl-card-label"
     st.markdown(
         (
             '<div class="pl-card">'
-            f'<div class="pl-card-label">{html.escape(label)}</div>'
+            f'<div class="{label_cls}">{html.escape(label)}</div>'
             f'<div class="pl-card-value">{html.escape(value)}</div>'
             f"{sub_html}"
             "</div>"
         ),
+        unsafe_allow_html=True,
+    )
+
+
+def _render_metric_strip(cells: list[tuple[str, str, str, str]], compact: bool = False) -> None:
+    """Render one unified multi-column metric strip with vertical dividers and small pill labels."""
+    strip_cls = "pl-metric-strip pl-metric-strip--compact" if compact else "pl-metric-strip"
+    inner_parts: list[str] = []
+    for pill_class, label, value, sub in cells:
+        sub_html = f'<div class="pl-card-sub">{html.escape(sub)}</div>' if sub else ""
+        inner_parts.append(
+            '<div class="pl-metric-cell">'
+            f'<div class="pl-pill {pill_class}">{html.escape(label)}</div>'
+            f'<div class="pl-card-value">{html.escape(value)}</div>'
+            f"{sub_html}"
+            "</div>"
+        )
+    st.markdown(
+        f'<div class="{strip_cls}" style="--pl-cols:{len(cells)};">{"".join(inner_parts)}</div>',
         unsafe_allow_html=True,
     )
 
@@ -95,6 +122,10 @@ def _get_growth_config_from_state() -> GrowthConfig:
         min_growth_mb=min_mb,
         min_growth_percent=min_pct,
     )
+
+
+def _get_theme_mode() -> str:
+    return "light" if st.session_state.get("light_theme_toggle", False) else "dark"
 
 
 def _get_session_store() -> IncrementalSessionStore:
@@ -123,7 +154,6 @@ def _render_session_view(
     time_recorded = format_duration_human(stats.duration_sec) if samples else "0s"
     sample_sub = f"{stats.total_ticks} sample(s) · {session.interval_sec:g}s step"
 
-    c1, c2, c3 = st.columns(3)
     if is_live:
         cpu_now = (
             f"{latest.combined_cpu_percent:.1f}%"
@@ -137,12 +167,13 @@ def _render_session_view(
         )
         mem_now = f"{raw_mem_now / BYTES_PER_MIB:,.0f} MiB" if raw_mem_now is not None else "—"
         proc_sub = f"{latest.process_count} process(es)" if latest is not None else "Priming..."
-        with c1:
-            _render_card("CPU now", cpu_now, proc_sub)
-        with c2:
-            _render_card("Memory now", mem_now, mem_metric_label)
-        with c3:
-            _render_card("Time recorded", time_recorded, sample_sub)
+        _render_metric_strip(
+            [
+                ("pl-pill-cpu", "CPU now", cpu_now, proc_sub),
+                ("pl-pill-mem", "Memory now", mem_now, mem_metric_label),
+                ("pl-pill-warn", "Time recorded", time_recorded, sample_sub),
+            ]
+        )
     else:
         cpu_avg_txt = f"{stats.cpu.average:.1f}%" if stats.cpu.average is not None else "—"
         cpu_peak_sub = f"Peak {stats.cpu.peak:.1f}%" if stats.cpu.peak is not None else "No CPU samples"
@@ -152,91 +183,121 @@ def _render_session_view(
             if stats.rss_mib.peak is not None
             else mem_metric_label
         )
-        with c1:
-            _render_card("CPU average", cpu_avg_txt, cpu_peak_sub)
-        with c2:
-            _render_card("Memory average", mem_avg_txt, mem_peak_sub)
-        with c3:
-            _render_card("Time recorded", time_recorded, sample_sub)
+        _render_metric_strip(
+            [
+                ("pl-pill-cpu", "CPU average", cpu_avg_txt, cpu_peak_sub),
+                ("pl-pill-mem", "Memory average", mem_avg_txt, mem_peak_sub),
+                ("pl-pill-warn", "Time recorded", time_recorded, sample_sub),
+            ]
+        )
 
     result_line = build_plain_english_result(stats)
     st.markdown(f'<div class="pl-result-line">{html.escape(result_line)}</div>', unsafe_allow_html=True)
 
-    if not samples:
-        st.info(
-            "Waiting for the first sample. ProcessLens primes psutil without saving the initial 0.0% CPU reading; "
-            f"data appears after {session.interval_sec:g}s."
+    theme_mode = _get_theme_mode()
+    if samples:
+        cpu_fig, mem_fig, helpers_fig = store.get_or_build_charts(
+            session=session,
+            ticks=samples,
+            latest_process_rows=latest_process_rows,
+            memory_metric=stats.memory_metric,
+            build_cpu_fn=lambda s, t: build_cpu_chart(s, t, theme_mode=theme_mode),
+            build_mem_fn=lambda s, t, memory_metric="RSS": build_memory_chart(
+                s, t, memory_metric=memory_metric, theme_mode=theme_mode
+            ),
+            build_helpers_fn=lambda rows, memory_metric="RSS": build_top_helpers_chart(
+                rows, memory_metric=memory_metric, theme_mode=theme_mode
+            ),
+            theme_mode=theme_mode,
         )
-        return
+    else:
+        cpu_fig, mem_fig, helpers_fig = None, None, None
 
-    cpu_fig, mem_fig, helpers_fig = store.get_or_build_charts(
-        session=session,
-        ticks=samples,
-        latest_process_rows=latest_process_rows,
-        memory_metric=stats.memory_metric,
-        build_cpu_fn=build_cpu_chart,
-        build_mem_fn=build_memory_chart,
-        build_helpers_fn=build_top_helpers_chart,
-    )
-
-    with st.container(border=True):
-        st.markdown('<div class="pl-chart-card-title">CPU Usage (%)</div>', unsafe_allow_html=True)
-        st.plotly_chart(
-            cpu_fig,
-            width="stretch",
-            key=f"{chart_key_prefix}_cpu_{session.id}",
-            config={"displayModeBar": False},
-        )
+    col_cpu, col_mem = st.columns(2)
+    with col_cpu:
+        with st.container(border=True, key=f"pl_chart_card_{chart_key_prefix}_cpu_{session.id}"):
+            st.markdown('<div class="pl-chart-card-title">CPU Usage (%)</div>', unsafe_allow_html=True)
+            if cpu_fig is not None:
+                st.plotly_chart(
+                    cpu_fig,
+                    width="stretch",
+                    height=300,
+                    theme=None,
+                    key=f"{chart_key_prefix}_cpu_{session.id}",
+                    config={"displayModeBar": False},
+                )
+            else:
+                st.markdown('<div class="pl-empty-chart">Collecting data...</div>', unsafe_allow_html=True)
 
     mem_heading = "Memory Usage (USS, MiB)" if use_uss else "Memory Usage (RSS fallback, MiB)"
-    with st.container(border=True):
-        st.markdown(f'<div class="pl-chart-card-title">{mem_heading}</div>', unsafe_allow_html=True)
-        st.plotly_chart(
-            mem_fig,
-            width="stretch",
-            key=f"{chart_key_prefix}_mem_{session.id}",
-            config={"displayModeBar": False},
-        )
+    with col_mem:
+        with st.container(border=True, key=f"pl_chart_card_{chart_key_prefix}_mem_{session.id}"):
+            st.markdown(f'<div class="pl-chart-card-title">{mem_heading}</div>', unsafe_allow_html=True)
+            if mem_fig is not None:
+                st.plotly_chart(
+                    mem_fig,
+                    width="stretch",
+                    height=300,
+                    theme=None,
+                    key=f"{chart_key_prefix}_mem_{session.id}",
+                    config={"displayModeBar": False},
+                )
+            else:
+                st.markdown('<div class="pl-empty-chart">Collecting data...</div>', unsafe_allow_html=True)
 
     helpers_heading = (
         "Top 5 Helpers (Memory USS MiB)" if use_uss else "Top 5 Helpers (Memory RSS MiB)"
     )
-    with st.container(border=True):
+    with st.container(border=True, key=f"pl_chart_card_{chart_key_prefix}_helpers_{session.id}"):
         st.markdown(f'<div class="pl-chart-card-title">{helpers_heading}</div>', unsafe_allow_html=True)
         if helpers_fig is not None:
             st.plotly_chart(
                 helpers_fig,
                 width="stretch",
+                height=240,
+                theme=None,
                 key=f"{chart_key_prefix}_helpers_{session.id}",
                 config={"displayModeBar": False},
             )
         else:
-            st.caption("No helper processes recorded in the latest tick.")
+            empty_msg = "Collecting data..." if not samples else "No helper processes recorded in the latest tick."
+            st.markdown(f'<div class="pl-empty-chart">{empty_msg}</div>', unsafe_allow_html=True)
+
+    if not samples:
+        return
 
     with st.expander("Details", expanded=False):
-        d1, d2, d3, d4 = st.columns(4)
-        with d1:
-            _render_card(
-                "CPU P95",
-                f"{stats.cpu.p95:.1f}%" if stats.cpu.p95 is not None else "Not enough data",
-                f"Requires >= {MIN_P95_SAMPLES} samples" if stats.cpu.p95 is None else "Recorded samples",
-            )
-        with d2:
-            _render_card(
-                "Memory P95",
-                f"{stats.rss_mib.p95:,.0f} MiB" if stats.rss_mib.p95 is not None else "Not enough data",
-                mem_metric_label,
-            )
-        with d3:
-            _render_card(
-                "Gaps & Denied",
-                f"{stats.gap_count} gaps",
-                f"{stats.missing_process_readings} denied/unavailable reads",
-            )
-        with d4:
-            mon_cpu = f"{stats.monitor_cpu_avg:.2f}%" if stats.monitor_cpu_avg is not None else "—"
-            mon_rss = f"{stats.monitor_rss_mib_avg:.1f} MiB" if stats.monitor_rss_mib_avg is not None else "—"
-            _render_card("Monitor Overhead", mon_cpu, f"Avg RSS {mon_rss}")
+        mon_cpu = f"{stats.monitor_cpu_avg:.2f}%" if stats.monitor_cpu_avg is not None else "—"
+        mon_rss = f"{stats.monitor_rss_mib_avg:.1f} MiB" if stats.monitor_rss_mib_avg is not None else "—"
+        _render_metric_strip(
+            [
+                (
+                    "pl-pill-cpu",
+                    "CPU P95",
+                    f"{stats.cpu.p95:.1f}%" if stats.cpu.p95 is not None else "Not enough data",
+                    f"Requires >= {MIN_P95_SAMPLES} samples" if stats.cpu.p95 is None else "Recorded samples",
+                ),
+                (
+                    "pl-pill-mem",
+                    "Memory P95",
+                    f"{stats.rss_mib.p95:,.0f} MiB" if stats.rss_mib.p95 is not None else "Not enough data",
+                    mem_metric_label,
+                ),
+                (
+                    "pl-pill-warn",
+                    "Gaps & Denied",
+                    f"{stats.gap_count} gaps",
+                    f"{stats.missing_process_readings} denied/unavailable reads",
+                ),
+                (
+                    "pl-pill-purple",
+                    "Monitor Overhead",
+                    mon_cpu,
+                    f"Avg RSS {mon_rss}",
+                ),
+            ],
+            compact=True,
+        )
 
         st.caption(f"Memory trend check: {stats.memory_growth.label} — {stats.memory_growth.reason}")
         if session.include_children and not use_uss:
@@ -246,26 +307,39 @@ def _render_session_view(
 
         if latest_process_rows:
             st.markdown("**Latest Tick Process Table**")
-            proc_table = pd.DataFrame(
-                [
-                    {
-                        "Role": pr.role,
-                        "PID": int(pr.pid),
-                        "Name": str(pr.name),
-                        "CPU (%)": round(float(pr.cpu_percent), 1) if pr.cpu_percent is not None else None,
-                        "RSS (MiB)": round(float(pr.rss_bytes) / BYTES_PER_MIB, 1) if pr.rss_bytes is not None else None,
-                        "USS (MiB)": round(float(pr.uss_bytes) / BYTES_PER_MIB, 1) if pr.uss_bytes is not None else None,
-                        "Status": str(pr.status),
-                        "Note": str(pr.error_message or ""),
-                    }
-                    for pr in latest_process_rows
-                ]
-            )
-            st.dataframe(
-                proc_table,
-                width="stretch",
-                hide_index=True,
-                row_height=SPACING["table_row_height_px"],
+            proc_rows_html: list[str] = []
+            for pr in latest_process_rows:
+                cpu_cell = f"{float(pr.cpu_percent):.1f}" if pr.cpu_percent is not None else "—"
+                rss_cell = f"{float(pr.rss_bytes) / BYTES_PER_MIB:.1f}" if pr.rss_bytes is not None else "None"
+                uss_cell = f"{float(pr.uss_bytes) / BYTES_PER_MIB:.1f}" if pr.uss_bytes is not None else "None"
+                proc_rows_html.append(
+                    "<tr>"
+                    f"<td>{html.escape(str(pr.role))}</td>"
+                    f'<td class="num">{int(pr.pid)}</td>'
+                    f"<td>{html.escape(str(pr.name))}</td>"
+                    f'<td class="num">{cpu_cell}</td>'
+                    f'<td class="num">{rss_cell}</td>'
+                    f'<td class="num">{uss_cell}</td>'
+                    f"<td>{html.escape(str(pr.status))}</td>"
+                    f"<td>{html.escape(str(pr.error_message or ''))}</td>"
+                    "</tr>"
+                )
+            st.markdown(
+                '<div class="pl-data-table-wrap">'
+                '<table class="pl-data-table" aria-label="Latest tick process breakdown">'
+                "<thead><tr>"
+                "<th>Role</th>"
+                '<th class="num">PID</th>'
+                "<th>Name</th>"
+                '<th class="num">CPU (%)</th>'
+                '<th class="num">RSS (MiB)</th>'
+                '<th class="num">USS (MiB)</th>'
+                "<th>Status</th>"
+                "<th>Note</th>"
+                "</tr></thead>"
+                f"<tbody>{''.join(proc_rows_html)}</tbody>"
+                "</table></div>",
+                unsafe_allow_html=True,
             )
 
         error_ticks = [s for s in samples if s.error_message]
@@ -276,9 +350,10 @@ def _render_session_view(
 
 
 def _render_home_table(db: Database, collector: BackgroundCollector) -> None:
-    st.markdown('<div class="pl-section-title">Running macOS Apps</div>', unsafe_allow_html=True)
-    st.caption(
-        "Processes are grouped by `.app` bundle (including helpers). Safari WebKit processes without verified ownership are listed separately."
+    st.markdown('<h2 class="pl-page-title">Running macOS Apps</h2>', unsafe_allow_html=True)
+    st.markdown(
+        '<p class="pl-page-subtitle">Processes are grouped by .app bundle (including helpers).</p>',
+        unsafe_allow_html=True,
     )
 
     include_non_app = bool(st.session_state.get("show_non_app", False))
@@ -292,16 +367,21 @@ def _render_home_table(db: Database, collector: BackgroundCollector) -> None:
         )
         st.session_state["home_non_app_flag"] = include_non_app
 
-    col_search, col_interval, col_refresh = st.columns([4, 1.4, 1.1])
+    col_search, col_interval_label, col_interval, col_refresh = st.columns(
+        [4.5, 1.35, 1.25, 0.95],
+        vertical_alignment="center",
+    )
     with col_search:
         search_query = st.text_input(
             "Search running apps",
-            placeholder="Filter by app name, bundle path, or PID...",
+            placeholder="Search by app name, bundle path, or PID",
             label_visibility="collapsed",
         )
+    with col_interval_label:
+        st.markdown('<div class="pl-inline-label">Refresh interval (s)</div>', unsafe_allow_html=True)
     with col_interval:
         interval_sec = st.number_input(
-            "Interval (s)",
+            "Refresh interval (s)",
             min_value=MIN_INTERVAL_SEC,
             max_value=MAX_INTERVAL_SEC,
             value=DEFAULT_INTERVAL_SEC,
@@ -329,59 +409,82 @@ def _render_home_table(db: Database, collector: BackgroundCollector) -> None:
     max_cpu = max((a.total_cpu_percent for a in filtered), default=100.0)
     max_cpu = max(max_cpu, 100.0)
 
-    df = pd.DataFrame(
-        [
-            {
-                "App": a.display_name,
-                "Processes": int(a.process_count),
-                "Memory (MiB)": round(a.total_rss_bytes / BYTES_PER_MIB, 1),
-                "CPU (%)": round(a.total_cpu_percent, 1),
-                "Group": (
-                    "WebKit (Unverified)"
-                    if a.group_type == "webkit_group"
-                    else ("App Bundle" if a.group_type == "app_bundle" else "Process")
-                ),
-            }
-            for a in filtered
-        ]
-    )
+    def _app_identity(app_obj: RunningApp) -> str:
+        return f"{app_obj.primary_pid}:{app_obj.primary_create_time:.6f}:{app_obj.display_name}"
 
-    event = st.dataframe(
-        df,
-        width="stretch",
-        height=440,
-        row_height=SPACING["table_row_height_px"],
-        hide_index=True,
-        on_select="rerun",
-        selection_mode="single-row",
-        key="home_apps_table",
-        column_config={
-            "App": st.column_config.TextColumn("App", width="large"),
-            "Processes": st.column_config.NumberColumn("Processes", format="%d", width="small"),
-            "Memory (MiB)": st.column_config.ProgressColumn(
-                "Memory",
-                format="%.0f MiB",
-                min_value=0.0,
-                max_value=float(round(max_mem, 0)),
-                width="medium",
-            ),
-            "CPU (%)": st.column_config.ProgressColumn(
-                "CPU",
-                format="%.1f%%",
-                min_value=0.0,
-                max_value=float(round(max_cpu, 0)),
-                width="medium",
-            ),
-            "Group": st.column_config.TextColumn("Grouping", width="small"),
-        },
-    )
+    def _on_app_checkbox_change(target_id: str, target_key: str) -> None:
+        checked = bool(st.session_state.get(target_key, False))
+        if checked:
+            st.session_state["home_selected_app_id"] = target_id
+            for k in list(st.session_state.keys()):
+                if str(k).startswith("home_app_chk_") and k != target_key:
+                    st.session_state[k] = False
+        elif st.session_state.get("home_selected_app_id") == target_id:
+            st.session_state["home_selected_app_id"] = None
 
-    selected_rows = event.selection.rows if event and event.selection else []
-    selected_app: RunningApp | None = (
-        filtered[selected_rows[0]] if selected_rows and selected_rows[0] < len(filtered) else None
-    )
+    selected_id = st.session_state.get("home_selected_app_id")
+    filtered_ids = {_app_identity(a): a for a in filtered}
+    if selected_id not in filtered_ids:
+        selected_id = None
 
-    col_sel_info, col_rec_btn = st.columns([4, 1.3])
+    with st.container(border=False, key="home_apps_box"):
+        st.markdown(
+            '<div class="pl-apps-header">'
+            "<div></div>"
+            "<div>App</div>"
+            '<div class="num">Processes</div>'
+            "<div>Memory</div>"
+            "<div>CPU</div>"
+            "<div>Grouping</div>"
+            "</div>",
+            unsafe_allow_html=True,
+        )
+        for app_item in filtered:
+            aid = _app_identity(app_item)
+            chk_key = f"home_app_chk_{app_item.primary_pid}_{int(app_item.primary_create_time * 1000)}_{app_item.group_type}"
+            is_sel = aid == selected_id
+            st.session_state[chk_key] = is_sel
+
+            mem_mib = float(app_item.total_rss_bytes) / BYTES_PER_MIB
+            cpu_pct = float(app_item.total_cpu_percent)
+            mem_fill = max(1.5 if mem_mib > 0 else 0.0, min(100.0, (mem_mib / max_mem) * 100.0))
+            cpu_fill = max(1.5 if cpu_pct > 0 else 0.0, min(100.0, (cpu_pct / max_cpu) * 100.0))
+            grp_txt = (
+                "WebKit (Unverified)"
+                if app_item.group_type == "webkit_group"
+                else ("App Bundle" if app_item.group_type == "app_bundle" else "Process")
+            )
+
+            col_chk, col_data = st.columns([0.05, 0.95], gap="small", vertical_alignment="center")
+            with col_chk:
+                st.checkbox(
+                    f"Select {app_item.display_name}",
+                    key=chk_key,
+                    label_visibility="collapsed",
+                    on_change=_on_app_checkbox_change,
+                    args=(aid, chk_key),
+                )
+            with col_data:
+                st.markdown(
+                    '<div class="pl-app-row-grid">'
+                    f'<div class="pl-app-name" title="{html.escape(app_item.display_name)}">{html.escape(app_item.display_name)}</div>'
+                    f'<div class="pl-app-proc">{int(app_item.process_count)}</div>'
+                    '<div class="pl-bar-cell">'
+                    f'<div class="pl-bar-track"><div class="pl-bar-fill pl-bar-fill--mem" style="width:{mem_fill:.1f}%"></div></div>'
+                    f'<span class="pl-bar-val">{mem_mib:,.0f} MiB</span>'
+                    "</div>"
+                    '<div class="pl-bar-cell">'
+                    f'<div class="pl-bar-track"><div class="pl-bar-fill pl-bar-fill--cpu" style="width:{cpu_fill:.1f}%"></div></div>'
+                    f'<span class="pl-bar-val">{cpu_pct:.1f}%</span>'
+                    "</div>"
+                    f'<div class="pl-app-group">{html.escape(grp_txt)}</div>'
+                    "</div>",
+                    unsafe_allow_html=True,
+                )
+
+    selected_app: RunningApp | None = filtered_ids.get(selected_id) if selected_id else None
+
+    col_sel_info, col_rec_btn = st.columns([5, 1.15], vertical_alignment="center")
     with col_sel_info:
         if selected_app is not None:
             extra = f" · {selected_app.ownership_note}" if selected_app.ownership_note else ""
@@ -390,7 +493,7 @@ def _render_home_table(db: Database, collector: BackgroundCollector) -> None:
                 f"({selected_app.process_count} process(es), {selected_app.total_rss_bytes / BYTES_PER_MIB:,.0f} MiB){extra}"
             )
         else:
-            st.caption("Select a row in the table above, then click **Record**.")
+            st.caption("Select an app above to start recording.")
     with col_rec_btn:
         if st.button(
             "Record",
@@ -422,32 +525,31 @@ def _render_recording_view(
     collector: BackgroundCollector,
     growth_cfg: GrowthConfig,
 ) -> None:
-    col_title, col_pause, col_stop = st.columns([5, 1.1, 1.1])
+    col_title, col_pause, col_stop = st.columns([5, 1.15, 1.15], vertical_alignment="center")
     with col_title:
         status_txt = "Recording" if active.status == "running" else "Paused"
         st.markdown(
-            f'<h2 class="pl-section-title">{html.escape(active.process_name)}</h2>'
-            f'<p class="pl-section-sub">{status_txt} · {active.interval_sec:g}s interval · Session {active.id}</p>',
+            f'<h2 class="pl-page-title" style="margin:0 !important;">{html.escape(active.process_name)}</h2>'
+            f'<p class="pl-section-sub" style="margin:4px 0 0 0 !important;">{status_txt} · {active.interval_sec:g}s interval · Session {active.id}</p>',
             unsafe_allow_html=True,
         )
     with col_pause:
         if active.status == "running":
-            if st.button("Pause", width="stretch"):
+            if st.button("Pause", key="recording_pause_btn", width="stretch"):
                 try:
                     collector.pause_session()
                     st.rerun()
                 except (InvalidSessionStateError, DatabaseError) as exc:
                     st.error(str(exc))
         else:
-            if st.button("Resume", type="primary", width="stretch"):
+            if st.button("Resume", key="recording_resume_btn", type="primary", width="stretch"):
                 try:
                     collector.resume_session()
                     st.rerun()
                 except (InvalidSessionStateError, ProcessNotFoundError, DatabaseError) as exc:
                     st.error(str(exc))
     with col_stop:
-        st.markdown('<div class="pl-stop-marker"></div>', unsafe_allow_html=True)
-        if st.button("Stop", width="stretch"):
+        if st.button("Stop", key="recording_stop_btn", width="stretch"):
             try:
                 stopped = collector.stop_session()
                 if stopped is not None:
@@ -488,6 +590,12 @@ def _render_monitor_tab(db: Database, collector: BackgroundCollector, growth_cfg
 
 
 def _render_compare_tab(db: Database, growth_cfg: GrowthConfig) -> None:
+    st.markdown('<h2 class="pl-page-title">Compare runs</h2>', unsafe_allow_html=True)
+    st.markdown(
+        '<p class="pl-page-subtitle">Compare CPU and memory across two recorded or demo runs.</p>',
+        unsafe_allow_html=True,
+    )
+
     sessions = db.list_sessions(include_demo=True)
     if len(sessions) < 2:
         st.info("Record at least two runs (or load `[DEMO]` runs under Advanced) to compare.")
@@ -499,10 +607,26 @@ def _render_compare_tab(db: Database, growth_cfg: GrowthConfig) -> None:
 
     col_a, col_b = st.columns(2)
     with col_a:
-        label_a = st.selectbox("Run A (baseline)", labels, index=0, key="cmp_run_a")
+        with st.container(border=True, key="cmp_box_a"):
+            st.markdown('<div class="pl-cmp-badge pl-cmp-badge--a">Run A (baseline)</div>', unsafe_allow_html=True)
+            label_a = st.selectbox(
+                "Run A (baseline)",
+                labels,
+                index=0,
+                key="cmp_run_a",
+                label_visibility="collapsed",
+            )
     with col_b:
-        default_b = 1 if len(labels) > 1 else 0
-        label_b = st.selectbox("Run B (comparison)", labels, index=default_b, key="cmp_run_b")
+        with st.container(border=True, key="cmp_box_b"):
+            st.markdown('<div class="pl-cmp-badge pl-cmp-badge--b">Run B (comparison)</div>', unsafe_allow_html=True)
+            default_b = 1 if len(labels) > 1 else 0
+            label_b = st.selectbox(
+                "Run B (comparison)",
+                labels,
+                index=default_b,
+                key="cmp_run_b",
+                label_visibility="collapsed",
+            )
 
     sess_a = label_map[label_a]
     sess_b = label_map[label_b]
@@ -516,61 +640,77 @@ def _render_compare_tab(db: Database, growth_cfg: GrowthConfig) -> None:
 
     if comparison.warnings:
         bullets = "\n".join(f"- {w}" for w in comparison.warnings)
-        st.warning(f"**Comparability warnings:**\n{bullets}")
+        st.warning(f"**Comparability warnings**\n\n{bullets}")
 
     stats_a, stats_b = comparison.summaries[0], comparison.summaries[1]
     pair_rows = compute_pair_comparison(stats_a, stats_b)
 
+    pill_classes = ("pl-pill-cpu", "pl-pill-cpu", "pl-pill-mem", "pl-pill-mem")
     c1, c2, c3, c4 = st.columns(4)
     card_targets = [c1, c2, c3, c4]
-    for col_widget, row in zip(card_targets, pair_rows[:4]):
+    for col_widget, row, pill_cls in zip(card_targets, pair_rows[:4], pill_classes):
         pct = row["pct_diff"]
         pct_txt = f"{pct:+.1f}% vs Run A" if isinstance(pct, (int, float)) else "N/A"
         val_b = row["run_b"]
         val_b_txt = f"{val_b:,.1f}" if isinstance(val_b, (int, float)) else "—"
         with col_widget:
-            _render_card(str(row["metric"]), val_b_txt, f"Run A: {row['run_a']} · {pct_txt}")
+            _render_card(str(row["metric"]), val_b_txt, f"Run A: {row['run_a']} · {pct_txt}", pill_class=pill_cls)
 
+    theme_mode = _get_theme_mode()
     col_chart_cpu, col_chart_mem = st.columns(2)
     with col_chart_cpu:
-        with st.container(border=True):
+        with st.container(border=True, key="pl_chart_card_cmp_cpu"):
             st.markdown('<div class="pl-chart-card-title">CPU Comparison (%)</div>', unsafe_allow_html=True)
             st.plotly_chart(
-                build_compare_bars_chart(stats_a, stats_b, metric="cpu"),
+                build_compare_bars_chart(stats_a, stats_b, metric="cpu", theme_mode=theme_mode),
                 width="stretch",
+                height=290,
+                theme=None,
                 key="cmp_bar_cpu",
                 config={"displayModeBar": False},
             )
     with col_chart_mem:
-        with st.container(border=True):
+        with st.container(border=True, key="pl_chart_card_cmp_mem"):
             st.markdown('<div class="pl-chart-card-title">Memory Comparison (MiB)</div>', unsafe_allow_html=True)
             st.plotly_chart(
-                build_compare_bars_chart(stats_a, stats_b, metric="mem"),
+                build_compare_bars_chart(stats_a, stats_b, metric="mem", theme_mode=theme_mode),
                 width="stretch",
+                height=290,
+                theme=None,
                 key="cmp_bar_mem",
                 config={"displayModeBar": False},
             )
 
-    diff_df = pd.DataFrame(
-        [
-            {
-                "Metric": str(r["metric"]),
-                "Run A": float(r["run_a"]) if r["run_a"] is not None else None,
-                "Run B": float(r["run_b"]) if r["run_b"] is not None else None,
-                "Difference (%)": (
-                    "—"
-                    if r["metric"] == "Duration (s)"
-                    else (f"{r['pct_diff']:+.1f}%" if r["pct_diff"] is not None else "N/A")
-                ),
-            }
-            for r in pair_rows
-        ]
-    )
-    st.dataframe(
-        diff_df,
-        width="stretch",
-        hide_index=True,
-        row_height=SPACING["table_row_height_px"],
+    table_rows_html: list[str] = []
+    for r in pair_rows:
+        metric_txt = html.escape(str(r["metric"]))
+        run_a_txt = html.escape(f"{float(r['run_a']):,.2f}".rstrip("0").rstrip(".")) if r["run_a"] is not None else "—"
+        run_b_txt = html.escape(f"{float(r['run_b']):,.2f}".rstrip("0").rstrip(".")) if r["run_b"] is not None else "—"
+        diff_txt = (
+            "—"
+            if r["metric"] == "Duration (s)"
+            else (f"{r['pct_diff']:+.1f}%" if r["pct_diff"] is not None else "N/A")
+        )
+        table_rows_html.append(
+            "<tr>"
+            f"<td>{metric_txt}</td>"
+            f'<td class="num">{run_a_txt}</td>'
+            f'<td class="num">{run_b_txt}</td>'
+            f'<td class="num">{html.escape(diff_txt)}</td>'
+            "</tr>"
+        )
+    st.markdown(
+        '<div class="pl-data-table-wrap">'
+        '<table class="pl-data-table" aria-label="Detailed run comparison">'
+        "<thead><tr>"
+        "<th>Metric</th>"
+        '<th class="num">Run A</th>'
+        '<th class="num">Run B</th>'
+        '<th class="num">Difference (%)</th>'
+        "</tr></thead>"
+        f"<tbody>{''.join(table_rows_html)}</tbody>"
+        "</table></div>",
+        unsafe_allow_html=True,
     )
     st.caption(comparison.disclaimer)
 
@@ -580,42 +720,92 @@ def _render_saved_runs_tab(
     collector: BackgroundCollector,
     growth_cfg: GrowthConfig,
 ) -> None:
+    st.markdown('<h2 class="pl-page-title">Saved Runs</h2>', unsafe_allow_html=True)
+    st.markdown(
+        '<p class="pl-page-subtitle">Inspect a recording, export its raw per-process data, or delete it.</p>',
+        unsafe_allow_html=True,
+    )
+
     sessions = db.list_sessions(include_demo=True)
     if not sessions:
         st.info("No saved runs yet. Record an app on the Monitor tab or load `[DEMO]` runs under Advanced.")
         return
 
     counts = db.get_session_sample_counts()
-    table_rows = []
+    labels_by_id = {s.id: _format_run_label(s, counts.get(s.id, 0)) for s in sessions}
+    sessions_by_label = {lbl: s for s, lbl in zip(sessions, labels_by_id.values())}
+    label_list = list(labels_by_id.values())
+
+    active_id = str(st.session_state.get("saved_selected_id", ""))
+    if active_id not in labels_by_id:
+        active_id = sessions[0].id
+        st.session_state["saved_selected_id"] = active_id
+
+    if st.session_state.get("saved_run_picker") not in sessions_by_label:
+        st.session_state["saved_run_picker"] = labels_by_id[active_id]
+    else:
+        active_id = sessions_by_label[st.session_state["saved_run_picker"]].id
+        st.session_state["saved_selected_id"] = active_id
+
+    saved_rows_html: list[str] = []
     for s in sessions:
         samples = db.get_session_samples(s.id, include_process_rows=False)
         stats = compute_session_stats(s, samples, growth_config=growth_cfg)
-        table_rows.append(
-            {
-                "Run ID": str(s.id),
-                "App": str(s.process_name),
-                "Type": "DEMO" if s.is_demo else "Recorded",
-                "Status": str(s.status),
-                "Samples": int(stats.total_ticks),
-                "Duration (s)": round(float(stats.duration_sec), 1),
-                "CPU Avg (%)": round(float(stats.cpu.average), 1) if stats.cpu.average is not None else None,
-                "CPU P95 (%)": f"{stats.cpu.p95:.1f}%" if stats.cpu.p95 is not None else "Not enough data",
-                "Memory Peak (MiB)": round(float(stats.rss_mib.peak), 1) if stats.rss_mib.peak is not None else None,
-                "Started (UTC)": str(s.started_at_utc),
-            }
+        row_cls = ' class="is-selected"' if s.id == active_id else ""
+        dur_txt = f"{round(float(stats.duration_sec), 1):g}"
+        cpu_avg_txt = f"{stats.cpu.average:.1f}" if stats.cpu.average is not None else "—"
+        cpu_p95_txt = f"{stats.cpu.p95:.1f}%" if stats.cpu.p95 is not None else "Not enough data"
+        mem_pk_txt = f"{stats.rss_mib.peak:.1f}" if stats.rss_mib.peak is not None else "—"
+        run_type = "DEMO" if s.is_demo else "Recorded"
+        saved_rows_html.append(
+            f"<tr{row_cls}>"
+            f"<td>{html.escape(str(s.id))}</td>"
+            f"<td>{html.escape(str(s.process_name))}</td>"
+            f"<td>{html.escape(run_type)}</td>"
+            f"<td>{html.escape(str(s.status))}</td>"
+            f'<td class="num">{int(stats.total_ticks)}</td>'
+            f'<td class="num">{dur_txt}</td>'
+            f'<td class="num">{cpu_avg_txt}</td>'
+            f'<td class="num">{html.escape(cpu_p95_txt)}</td>'
+            f'<td class="num">{mem_pk_txt}</td>'
+            f"<td>{html.escape(str(s.started_at_utc))}</td>"
+            "</tr>"
         )
-    st.dataframe(
-        pd.DataFrame(table_rows),
-        width="stretch",
-        hide_index=True,
-        row_height=SPACING["table_row_height_px"],
+    st.markdown(
+        '<div class="pl-data-table-wrap">'
+        '<table class="pl-data-table" aria-label="Saved runs table">'
+        "<thead><tr>"
+        "<th>Run ID</th>"
+        "<th>App</th>"
+        "<th>Type</th>"
+        "<th>Status</th>"
+        '<th class="num">Samples</th>'
+        '<th class="num">Duration (s)</th>'
+        '<th class="num">CPU Avg (%)</th>'
+        '<th class="num">CPU P95 (%)</th>'
+        '<th class="num">Memory Peak (MiB)</th>'
+        "<th>Started (UTC)</th>"
+        "</tr></thead>"
+        f"<tbody>{''.join(saved_rows_html)}</tbody>"
+        "</table></div>",
+        unsafe_allow_html=True,
     )
 
-    labels = {_format_run_label(s, counts.get(s.id, 0)): s for s in sessions}
-    selected_label = st.selectbox("Inspect, export, or delete a saved run", list(labels.keys()))
-    selected_session = labels[selected_label]
+    def _on_saved_picker_change() -> None:
+        picked = st.session_state.get("saved_run_picker")
+        if picked in sessions_by_label:
+            st.session_state["saved_selected_id"] = sessions_by_label[picked].id
 
-    col_dl, col_del = st.columns([2, 1])
+    col_pick, col_dl, col_del = st.columns([5.2, 2.0, 1.25], vertical_alignment="bottom")
+    with col_pick:
+        selected_label = st.selectbox(
+            "Selected run",
+            label_list,
+            key="saved_run_picker",
+            on_change=_on_saved_picker_change,
+        )
+        selected_session = sessions_by_label[selected_label]
+        st.session_state["saved_selected_id"] = selected_session.id
     with col_dl:
         try:
             csv_data = export_session_csv(db, selected_session.id)
@@ -631,16 +821,17 @@ def _render_saved_runs_tab(
     with col_del:
         active = collector.get_status_snapshot().active_session
         is_active_target = active is not None and active.id == selected_session.id
-        if st.button("Delete Run", disabled=is_active_target, width="stretch"):
+        if st.button("Delete Run", key="saved_delete_btn", disabled=is_active_target, width="stretch"):
             try:
                 db.delete_session(selected_session.id)
                 _get_session_store().invalidate(selected_session.id)
+                st.session_state.pop("saved_selected_id", None)
+                st.session_state.pop("saved_run_picker", None)
                 st.success(f"Deleted run `{selected_session.id}`.")
                 st.rerun()
             except (ActiveSessionExistsError, DatabaseError) as exc:
                 st.error(str(exc))
 
-    st.divider()
     _render_session_view(
         selected_session,
         db=db,
@@ -651,70 +842,105 @@ def _render_saved_runs_tab(
 
 
 def _render_advanced_tab(db: Database, collector: BackgroundCollector) -> None:
+    st.markdown('<h2 class="pl-page-title">Advanced</h2>', unsafe_allow_html=True)
+    st.markdown(
+        '<p class="pl-page-subtitle">Adjust monitoring thresholds, load demo data, and look up metric definitions.</p>',
+        unsafe_allow_html=True,
+    )
+
     col_thresh, col_demo = st.columns(2)
     with col_thresh:
-        st.markdown("**Memory Growth Heuristic Thresholds**")
-        st.caption(
-            "Flags 'Possible memory growth' (never called a leak) only when sustained across all thresholds."
-        )
-        st.number_input(
-            "Minimum duration (minutes)",
-            min_value=1.0,
-            max_value=240.0,
-            value=float(st.session_state.get("growth_min_minutes", DEFAULT_GROWTH_MIN_DURATION_SEC / 60.0)),
-            step=1.0,
-            key="growth_min_minutes",
-        )
-        st.number_input(
-            "Minimum sustained memory rise (MiB)",
-            min_value=1.0,
-            max_value=10240.0,
-            value=float(st.session_state.get("growth_min_mb", DEFAULT_GROWTH_MIN_MB)),
-            step=5.0,
-            key="growth_min_mb",
-        )
-        st.number_input(
-            "Minimum sustained memory rise (%)",
-            min_value=1.0,
-            max_value=500.0,
-            value=float(st.session_state.get("growth_min_pct", DEFAULT_GROWTH_MIN_PERCENT)),
-            step=1.0,
-            key="growth_min_pct",
-        )
+        with st.container(border=True, key="adv_thresholds_card"):
+            st.markdown('<div class="pl-chart-card-title">Memory Growth Heuristic Thresholds</div>', unsafe_allow_html=True)
+            st.caption(
+                "Flags 'Possible memory growth' (never called a leak) only when sustained across all thresholds."
+            )
+            threshold_specs = [
+                (
+                    "Minimum duration (minutes)",
+                    "growth_min_minutes",
+                    1.0,
+                    240.0,
+                    float(st.session_state.get("growth_min_minutes", DEFAULT_GROWTH_MIN_DURATION_SEC / 60.0)),
+                    1.0,
+                ),
+                (
+                    "Minimum sustained memory rise (MiB)",
+                    "growth_min_mb",
+                    1.0,
+                    10240.0,
+                    float(st.session_state.get("growth_min_mb", DEFAULT_GROWTH_MIN_MB)),
+                    5.0,
+                ),
+                (
+                    "Minimum sustained memory rise (%)",
+                    "growth_min_pct",
+                    1.0,
+                    500.0,
+                    float(st.session_state.get("growth_min_pct", DEFAULT_GROWTH_MIN_PERCENT)),
+                    1.0,
+                ),
+            ]
+            for label_txt, state_key, min_v, max_v, val_v, step_v in threshold_specs:
+                row_lbl, row_inp = st.columns([1.45, 1.0], vertical_alignment="center")
+                with row_lbl:
+                    st.markdown(f'<div class="pl-setting-label">{html.escape(label_txt)}</div>', unsafe_allow_html=True)
+                with row_inp:
+                    st.number_input(
+                        label_txt,
+                        min_value=min_v,
+                        max_value=max_v,
+                        value=val_v,
+                        step=step_v,
+                        key=state_key,
+                        label_visibility="collapsed",
+                    )
 
     with col_demo:
-        st.markdown("**Demo Data & Discovery**")
-        st.caption("Load clearly labelled `[DEMO]` sample runs to test charts and comparisons.")
-        if st.button("Load [DEMO] Sample Runs", width="stretch"):
-            try:
-                created = create_demo_sessions(db, replace_existing=True)
-                store = _get_session_store()
-                for d in created:
-                    store.invalidate(d.id)
-                st.success(f"Loaded {len(created)} `[DEMO]` run(s).")
-                st.rerun()
-            except DatabaseError as exc:
-                st.error(f"Could not load demo runs: {exc}")
+        with st.container(border=True, key="adv_demo_card"):
+            st.markdown('<div class="pl-chart-card-title">Demo Data & Discovery</div>', unsafe_allow_html=True)
+            st.caption("Load clearly labelled `[DEMO]` sample runs to test charts and comparisons.")
+            if st.button("Load [DEMO] Sample Runs"):
+                try:
+                    created = create_demo_sessions(db, replace_existing=True)
+                    store = _get_session_store()
+                    for d in created:
+                        store.invalidate(d.id)
+                    st.success(f"Loaded {len(created)} `[DEMO]` run(s).")
+                    st.rerun()
+                except DatabaseError as exc:
+                    st.error(f"Could not load demo runs: {exc}")
 
-        st.checkbox(
-            "Show non-.app background/CLI processes on Home",
-            value=bool(st.session_state.get("show_non_app", False)),
-            key="show_non_app",
-        )
+            st.checkbox(
+                "Show non-.app background/CLI processes on Home",
+                value=bool(st.session_state.get("show_non_app", False)),
+                key="show_non_app",
+            )
 
-        status = collector.get_status_snapshot()
-        st.caption(
-            f"Background thread alive: {'Yes' if status.thread_alive else 'No'} · "
-            f"Pending DB retries: {status.pending_retry_ticks}"
-        )
+            status = collector.get_status_snapshot()
+            st.caption(
+                f"Background thread alive: {'Yes' if status.thread_alive else 'No'} · "
+                f"Pending DB retries: {status.pending_retry_ticks}"
+            )
 
     st.divider()
-    st.markdown("**Metrics, Sources & Limits**")
-    for metric in METRIC_DEFINITIONS:
-        with st.container(border=True):
-            st.markdown(f"**{metric.name}**")
-            st.caption(f"Unit: {metric.unit} · Source: `{metric.source}`")
-            st.write(metric.description)
+    st.markdown('<div class="pl-section-title">Metrics, Sources & Limits</div>', unsafe_allow_html=True)
+    for idx in range(0, len(METRIC_DEFINITIONS), 2):
+        pair = METRIC_DEFINITIONS[idx : idx + 2]
+        if len(pair) == 2:
+            m_cols = st.columns(2)
+            for m_col, metric in zip(m_cols, pair):
+                with m_col:
+                    with st.container(border=True, key=f"adv_metric_{metric.name}"):
+                        st.markdown(f"**{metric.name}**")
+                        st.caption(f"Unit: {metric.unit} · Source: `{metric.source}`")
+                        st.write(metric.description)
+        else:
+            metric = pair[0]
+            with st.container(border=True, key=f"adv_metric_{metric.name}"):
+                st.markdown(f"**{metric.name}**")
+                st.caption(f"Unit: {metric.unit} · Source: `{metric.source}`")
+                st.write(metric.description)
 
     st.caption(
         "macOS local only · No Windows support · No GPU, disk, network, sensor, or battery monitoring · "
@@ -724,7 +950,9 @@ def _render_advanced_tab(db: Database, collector: BackgroundCollector) -> None:
 
 def main() -> None:
     st.set_page_config(page_title="ProcessLens", page_icon="🔍", layout="wide")
-    st.markdown(build_streamlit_css(), unsafe_allow_html=True)
+    st.session_state.setdefault("light_theme_toggle", False)
+    theme_mode = _get_theme_mode()
+    st.markdown(build_streamlit_css(theme_mode), unsafe_allow_html=True)
 
     try:
         db = get_database()
@@ -734,8 +962,32 @@ def main() -> None:
         st.error(f"Database initialization failed: {exc}")
         return
 
-    st.title("ProcessLens")
-    st.caption("Record one macOS app's CPU & memory and compare two runs locally.")
+    valid_navs = {item[0] for item in NAV_ITEMS}
+    active_nav = str(st.session_state.get("active_nav", "monitor"))
+    if active_nav not in valid_navs:
+        active_nav = "monitor"
+        st.session_state["active_nav"] = active_nav
+
+    col_brand, col_toggle = st.columns([6.4, 1.3], vertical_alignment="center")
+    with col_brand:
+        st.markdown('<div class="pl-brand-row"><div class="pl-brand">ProcessLens</div></div>', unsafe_allow_html=True)
+    with col_toggle:
+        st.toggle("Light theme", key="light_theme_toggle")
+
+    with st.container(key="nav_strip"):
+        nav_cols = st.columns(len(NAV_ITEMS))
+        for col_widget, (nav_id, title, subtitle) in zip(nav_cols, NAV_ITEMS):
+            with col_widget:
+                if st.button(
+                    f"**{title}**\n\n{subtitle}",
+                    key=f"nav_btn_{nav_id}",
+                    width="stretch",
+                ):
+                    if active_nav != nav_id:
+                        st.session_state["active_nav"] = nav_id
+                        st.rerun()
+
+    st.markdown(build_nav_active_css(active_nav, theme_mode=theme_mode), unsafe_allow_html=True)
 
     status = collector.get_status_snapshot()
     if status.recovered_incomplete_on_startup > 0 and not st.session_state.get("ack_recovery"):
@@ -748,16 +1000,13 @@ def main() -> None:
             st.rerun()
 
     growth_cfg = _get_growth_config_from_state()
-    tab_monitor, tab_compare, tab_saved, tab_advanced = st.tabs(
-        ["Monitor", "Compare", "Saved Runs", "Advanced"]
-    )
-    with tab_monitor:
+    if active_nav == "monitor":
         _render_monitor_tab(db, collector, growth_cfg)
-    with tab_compare:
+    elif active_nav == "compare":
         _render_compare_tab(db, growth_cfg)
-    with tab_saved:
+    elif active_nav == "saved":
         _render_saved_runs_tab(db, collector, growth_cfg)
-    with tab_advanced:
+    else:
         _render_advanced_tab(db, collector)
 
 

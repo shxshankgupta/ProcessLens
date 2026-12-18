@@ -76,9 +76,6 @@ def _resolve_group_for_proc(
         cur_ppid = parent.ppid
 
     proc = by_pid[pid]
-    if is_webkit_process(proc.name, proc.exe):
-        return WEBKIT_GROUP_KEY, WEBKIT_GROUP_NAME, "webkit_group", ""
-
     return f"pid:{pid}:{proc.create_time}", proc.name, "pid", ""
 
 
@@ -86,7 +83,7 @@ def group_process_snapshots(
     snapshots: list[_RawProc],
     include_non_app: bool = False,
 ) -> list[RunningApp]:
-    """Group raw process snapshots into `.app` bundles + unverified WebKit group."""
+    """Group raw process snapshots into `.app` bundles (including helpers)."""
     by_pid = {p.pid: p for p in snapshots}
     direct_bundle: dict[int, tuple[str, str]] = {}
     for p in snapshots:

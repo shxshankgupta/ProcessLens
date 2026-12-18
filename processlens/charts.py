@@ -9,7 +9,7 @@ import plotly.graph_objects as go
 
 from processlens.analytics import SessionStats
 from processlens.models import BYTES_PER_MIB, ProcessSampleRecord, SessionRecord, TickSampleRecord
-from processlens.theme import CHART_COLORS, COLORS, get_plotly_base_layout
+from processlens.theme import get_chart_palette, get_plotly_base_layout, get_theme_palette
 
 _LOCAL_TZ = datetime.now().astimezone().tzinfo
 _DT_CACHE: dict[str, datetime] = {}
@@ -192,7 +192,12 @@ def _build_area_figure(
     fill_bottom: str,
     yaxis_title: str,
     hovertemplate: str,
-) -> go.Figure:
+    theme_mode: str = "dark",
+) -> go.Figure | None:
+    valid_count = sum(1 for v in ys if v is not None)
+    if valid_count == 0:
+        return None
+
     xaxis_cfg: dict[str, object] = {}
     if tick_vals:
         xaxis_cfg["tickmode"] = "array"
@@ -204,14 +209,19 @@ def _build_area_figure(
         yaxis_title=yaxis_title,
         xaxis_cfg=xaxis_cfg,
         showlegend=False,
+        theme_mode=theme_mode,
     )
+
+    scatter_mode = "lines+markers" if valid_count == 1 else "lines"
+    marker_cfg = {"size": 6, "color": line_color} if valid_count == 1 else None
 
     return go.Figure(
         data=[
             go.Scatter(
                 x=xs,
                 y=ys,
-                mode="lines",
+                mode=scatter_mode,
+                marker=marker_cfg,
                 fill="tozeroy",
                 fillgradient={
                     "type": "vertical",
@@ -227,9 +237,14 @@ def _build_area_figure(
     )
 
 
-def build_cpu_chart(session: SessionRecord, samples: Sequence[TickSampleRecord]) -> go.Figure:
+def build_cpu_chart(
+    session: SessionRecord,
+    samples: Sequence[TickSampleRecord],
+    theme_mode: str = "dark",
+) -> go.Figure | None:
     """Full-width 300px CPU area chart: smooth bounded curve, gradient fill, <= 6 time labels."""
     del session
+    cc = get_chart_palette(theme_mode)
     xs, ys, tick_vals, tick_texts = _build_single_area_series(
         samples,
         lambda s: round(s.combined_cpu_percent, 2) if s.combined_cpu_percent is not None else None,
@@ -239,11 +254,12 @@ def build_cpu_chart(session: SessionRecord, samples: Sequence[TickSampleRecord])
         ys=ys,
         tick_vals=tick_vals,
         tick_texts=tick_texts,
-        line_color=CHART_COLORS["cpu_line"],
-        fill_top=CHART_COLORS["cpu_fill_top"],
-        fill_bottom=CHART_COLORS["cpu_fill_bottom"],
+        line_color=cc["cpu_line"],
+        fill_top=cc["cpu_fill_top"],
+        fill_bottom=cc["cpu_fill_bottom"],
         yaxis_title="CPU (%)",
         hovertemplate="%{x|%H:%M:%S}<br><b>%{y:.1f}%</b><extra></extra>",
+        theme_mode=theme_mode,
     )
 
 
@@ -251,9 +267,11 @@ def build_memory_chart(
     session: SessionRecord,
     samples: Sequence[TickSampleRecord],
     memory_metric: str = "RSS",
-) -> go.Figure:
+    theme_mode: str = "dark",
+) -> go.Figure | None:
     """Full-width 300px memory area chart: USS if readable across session, else RSS fallback."""
     del session
+    cc = get_chart_palette(theme_mode)
     use_uss = memory_metric == "USS"
     xs, ys, tick_vals, tick_texts = _build_single_area_series(
         samples,
@@ -267,11 +285,12 @@ def build_memory_chart(
         ys=ys,
         tick_vals=tick_vals,
         tick_texts=tick_texts,
-        line_color=CHART_COLORS["mem_line"],
-        fill_top=CHART_COLORS["mem_fill_top"],
-        fill_bottom=CHART_COLORS["mem_fill_bottom"],
+        line_color=cc["mem_line"],
+        fill_top=cc["mem_fill_top"],
+        fill_bottom=cc["mem_fill_bottom"],
         yaxis_title=y_label,
         hovertemplate="%{x|%H:%M:%S}<br><b>%{y:,.1f} MiB</b><extra></extra>",
+        theme_mode=theme_mode,
     )
 
 
@@ -287,8 +306,11 @@ def get_top_helpers(process_rows: Sequence[ProcessSampleRecord], limit: int = 5)
 def build_top_helpers_chart(
     process_rows: Sequence[ProcessSampleRecord],
     memory_metric: str = "RSS",
+    theme_mode: str = "dark",
 ) -> go.Figure | None:
     """Horizontal bar chart of top 5 helpers by memory (MiB) styled with purple bars."""
+    c = get_theme_palette(theme_mode)
+    cc = get_chart_palette(theme_mode)
     top = get_top_helpers(process_rows, limit=5)
     if not top:
         return None
@@ -313,9 +335,9 @@ def build_top_helpers_chart(
         height=240,
         yaxis_title="",
         xaxis_cfg={
-            "title": {"text": "Memory USS (MiB)" if use_uss else "Memory RSS (MiB)", "font": {"color": COLORS["muted"], "size": 12}},
+            "title": {"text": "Memory USS (MiB)" if use_uss else "Memory RSS (MiB)", "font": {"color": c["muted"], "size": 12}},
             "showgrid": True,
-            "gridcolor": CHART_COLORS["grid_h"],
+            "gridcolor": cc["grid_h"],
             "griddash": "dash",
             "range": [0, max_x * 1.18],
         },
@@ -325,6 +347,7 @@ def build_top_helpers_chart(
         },
         margin={"l": 16, "r": 64, "t": 8, "b": 34},
         showlegend=False,
+        theme_mode=theme_mode,
     )
     layout["hovermode"] = "y"
 
@@ -334,10 +357,10 @@ def build_top_helpers_chart(
                 x=mem_vals,
                 y=labels,
                 orientation="h",
-                marker={"color": CHART_COLORS["helpers_bar"]},
+                marker={"color": cc["helpers_bar"]},
                 text=[f"{v:,.0f} MiB" for v in mem_vals],
                 textposition="outside",
-                textfont={"color": COLORS["text"], "size": 12},
+                textfont={"color": c["text"], "size": 12},
                 hovertext=hovers,
                 hovertemplate="%{hovertext}<extra></extra>",
             )
@@ -351,8 +374,11 @@ def build_compare_bars_chart(
     run_a: SessionStats,
     run_b: SessionStats,
     metric: str = "cpu",
+    theme_mode: str = "dark",
 ) -> go.Figure:
     """Side-by-side grouped bar chart comparing Run A and Run B (CPU or Memory avg/peak)."""
+    c = get_theme_palette(theme_mode)
+    cc = get_chart_palette(theme_mode)
     label_a = f"Run A: {run_a.session.process_name} ({run_a.session.id})"
     label_b = f"Run B: {run_b.session.process_name} ({run_b.session.id})"
 
@@ -377,6 +403,7 @@ def build_compare_bars_chart(
         margin={"l": 54, "r": 16, "t": 28, "b": 34},
         showlegend=True,
         barmode="group",
+        theme_mode=theme_mode,
     )
 
     return go.Figure(
@@ -385,19 +412,19 @@ def build_compare_bars_chart(
                 name=label_a,
                 x=categories,
                 y=vals_a,
-                marker={"color": COLORS["blue"]},
+                marker={"color": cc["cmp_a_bar"]},
                 text=[f"{v:,.1f} {unit}" for v in vals_a],
                 textposition="outside",
-                textfont={"color": COLORS["text"], "size": 12},
+                textfont={"color": c["text"], "size": 12},
             ),
             go.Bar(
                 name=label_b,
                 x=categories,
                 y=vals_b,
-                marker={"color": COLORS["green"]},
+                marker={"color": cc["cmp_b_bar"]},
                 text=[f"{v:,.1f} {unit}" for v in vals_b],
                 textposition="outside",
-                textfont={"color": COLORS["text"], "size": 12},
+                textfont={"color": c["text"], "size": 12},
             ),
         ],
         layout=layout,

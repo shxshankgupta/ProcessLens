@@ -4,7 +4,15 @@ from __future__ import annotations
 
 from processlens.charts import build_cpu_chart, build_memory_chart, build_top_helpers_chart
 from processlens.models import BYTES_PER_MIB, ProcessSampleRecord, SessionRecord, TickSampleRecord
-from processlens.theme import COLORS, FONTS_DIR, SPACING, TYPOGRAPHY, build_streamlit_css
+from processlens.theme import (
+    COLORS,
+    FONTS_DIR,
+    LIGHT_COLORS,
+    SPACING,
+    TYPOGRAPHY,
+    build_nav_active_css,
+    build_streamlit_css,
+)
 
 
 def test_theme_palette_typography_spacing_and_local_barlow_font() -> None:
@@ -36,6 +44,83 @@ def test_theme_palette_typography_spacing_and_local_barlow_font() -> None:
     assert "data:font/ttf;base64," in css
     assert "http://" not in css
     assert "https://" not in css
+    assert '[data-testid="stAppViewContainer"] *' not in css
+    assert '[data-testid="stSidebar"] *' not in css
+    assert '[data-testid="stIconMaterial"]' in css
+    assert '"Material Symbols Rounded"' in css
+    assert ".pl-metric-strip" in css
+    assert "table.pl-data-table th.num" in css
+    assert "@media (max-width: 900px)" in css
+
+    nav_css = build_nav_active_css("monitor")
+    assert 'content: "Current"' in nav_css
+    assert "st-key-nav_btn_monitor" in nav_css
+
+    assert LIGHT_COLORS["page_bg"] == "#f6ebdd"
+    assert LIGHT_COLORS["card_bg"] == "#fffaf1"
+    assert LIGHT_COLORS["border"] == "#dfd1be"
+    assert LIGHT_COLORS["text"] == "#30271f"
+    assert LIGHT_COLORS["muted"] == "#65574b"
+    assert LIGHT_COLORS["blue"] == "#4a6d86"
+    assert LIGHT_COLORS["green"] == "#325945"
+    assert LIGHT_COLORS["purple"] == "#c2a4c1"
+
+    light_css = build_streamlit_css("light")
+    assert "#f6ebdd" in light_css
+    assert "#fffaf1" in light_css
+    assert "#30271f" in light_css
+    assert "#f9e8bd" in light_css
+    assert "st-key-nav_btn_monitor" in build_nav_active_css("monitor", theme_mode="light")
+    assert "pointer-events: none !important" in css
+    assert "pointer-events: none !important" in light_css
+    assert '[class*="st-key-home_apps_box"]' in light_css
+    assert "pl-apps-header" in light_css
+    assert '[data-testid="stDataFrame"] > div' not in light_css
+    assert '[data-testid="stExpander"] > details > summary' in light_css
+    assert '[data-testid="stSelectbox"] > div:not([data-testid="stWidgetLabel"]) > div:first-child' in light_css
+    assert '[data-testid="stSelectbox"] input' in light_css
+
+
+def test_empty_and_single_point_charts_handle_live_startup() -> None:
+    sess = SessionRecord(
+        id="live-1",
+        process_name="LiveApp",
+        target_pid=100,
+        target_create_time=1.0,
+        cmdline="",
+        include_children=True,
+        interval_sec=1.0,
+        status="running",
+        end_reason=None,
+        started_at_utc="2026-12-17T10:00:00.000+00:00",
+        ended_at_utc=None,
+        start_monotonic_sec=0.0,
+        logical_cpu_count=8,
+    )
+    assert build_cpu_chart(sess, []) is None
+    assert build_memory_chart(sess, [], memory_metric="RSS") is None
+
+    one_tick = [
+        TickSampleRecord(
+            session_id="live-1",
+            seq_no=1,
+            recorded_at_utc="2026-12-17T10:00:01.000+00:00",
+            monotonic_sec=1.0,
+            elapsed_sec=1.0,
+            dt_sec=1.0,
+            gap_detected=False,
+            combined_cpu_percent=14.5,
+            combined_rss_bytes=120 * BYTES_PER_MIB,
+            process_count=1,
+            missing_process_count=0,
+            monitor_cpu_percent=0.2,
+            monitor_rss_bytes=30 * BYTES_PER_MIB,
+        )
+    ]
+    c1 = build_cpu_chart(sess, one_tick)
+    m1 = build_memory_chart(sess, one_tick, memory_metric="RSS")
+    assert c1 is not None and c1.data[0].mode == "lines+markers"
+    assert m1 is not None and m1.data[0].mode == "lines+markers"
 
 
 def test_smooth_area_charts_do_not_overshoot_and_use_gradient_and_dashed_hgrid() -> None:

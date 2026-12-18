@@ -116,13 +116,11 @@ def test_grouping_includes_helpers_and_separates_unverified_webkit() -> None:
 
     apps = group_process_snapshots(snaps, include_non_app=False)
     names = [a.display_name for a in apps]
-    assert names == ["Google Chrome", WEBKIT_GROUP_NAME, "Safari"]  # Sorted by memory desc: 820, 400, 260 MiB
+    assert names == ["Google Chrome", "Safari"]  # Sorted by memory desc: 820, 260 MiB; unverified WebKit excluded
     assert apps[0].process_count == 3
     assert apps[0].total_rss_bytes == 820 * BYTES_PER_MIB
-    assert apps[1].group_type == "webkit_group"
-    assert apps[1].process_count == 1
-    assert apps[2].process_count == 2
-    assert len(filter_apps(apps, "webkit")) == 1
+    assert apps[1].process_count == 2
+    assert len(filter_apps(apps, "chrome")) == 1
 
 
 def test_app_bundle_sampler_tracks_all_helpers_and_exits_when_empty() -> None:
